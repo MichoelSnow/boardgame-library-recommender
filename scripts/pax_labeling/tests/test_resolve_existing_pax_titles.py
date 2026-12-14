@@ -278,11 +278,11 @@ def test_resolve_matches_includes_bgg_name_columns() -> None:
             {
                 "title": "Catan",
                 "title_id": 1,
-                "game": "g1",
+                "game_id": "g1",
                 "game_barcode": "b1",
                 "publisher_name": "Kosmos",
                 "bgg_id": None,
-                "game_year": 1996,
+                "created_year": 1996,
                 "status": 1,
             }
         ]
@@ -334,11 +334,11 @@ def test_resolve_matches_skips_excluded_title_ids() -> None:
             {
                 "title": "Catan",
                 "title_id": 42,
-                "game": "g1",
+                "game_id": "g1",
                 "game_barcode": "b1",
                 "publisher_name": "Kosmos",
                 "bgg_id": None,
-                "game_year": 1996,
+                "created_year": 1996,
                 "status": 1,
             }
         ]
@@ -388,11 +388,11 @@ def test_resolve_matches_can_use_publisher_first_fallback() -> None:
             {
                 "title": "box art alias",
                 "title_id": 5406,
-                "game": "g1",
+                "game_id": "g1",
                 "game_barcode": "b1",
                 "publisher_name": "Chip Theory Games",
                 "bgg_id": None,
-                "game_year": 2025,
+                "created_year": 2025,
                 "status": 1,
             }
         ]

@@ -47,6 +47,16 @@ def coerce_optional_int(value: Any) -> int | None:
         return None
 
 
+def coerce_nullable_integer_columns(
+    frame: pd.DataFrame, columns: tuple[str, ...]
+) -> None:
+    for column in columns:
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(
+                "Int64"
+            )
+
+
 def resolve_matches(
     raw_df: pd.DataFrame,
     *,
@@ -78,8 +88,8 @@ def resolve_matches(
         lambda value: normalize_text(value, alnum_only=True)
     )
     work_df["publisher_norm"] = work_df["publisher_name"].map(clean_raw_publisher)
-    work_df["game_year_num"] = pd.to_numeric(
-        work_df["game_year"], errors="coerce"
+    work_df["created_year_num"] = pd.to_numeric(
+        work_df["created_year"], errors="coerce"
     ).astype("Int64")
     work_df["bgg_id_num"] = pd.to_numeric(work_df["bgg_id"], errors="coerce").astype(
         "Int64"
@@ -92,7 +102,7 @@ def resolve_matches(
         row_dict = row._asdict()
         title_id = coerce_optional_int(row_dict.get("title_id"))
         row_bgg_id = coerce_optional_int(row_dict.get("bgg_id_num"))
-        row_game_year = coerce_optional_int(row_dict.get("game_year_num"))
+        row_created_year = coerce_optional_int(row_dict.get("created_year_num"))
         row_title_norm = str(row_dict.get("title_norm", ""))
         row_title_key = str(row_dict.get("title_key", ""))
         row_publisher_norm = str(row_dict.get("publisher_norm", ""))
@@ -171,7 +181,7 @@ def resolve_matches(
                 row_title_norm=row_title_norm,
                 row_title_key=row_title_key,
                 row_publisher_norm=row_publisher_norm,
-                row_game_year=row_game_year,
+                row_game_year=row_created_year,
                 row_bgg_id=row_bgg_id,
                 games_lookup=games_lookup,
                 publishers_by_game=publishers_by_game,
@@ -226,9 +236,9 @@ def resolve_matches(
                             else None
                         )
                         if (
-                            row_game_year is not None
+                            row_created_year is not None
                             and candidate_year is not None
-                            and row_game_year + 1 < candidate_year
+                            and row_created_year + 1 < candidate_year
                         ):
                             continue
                         candidate_ids.add(publisher_candidate_id)
@@ -247,7 +257,7 @@ def resolve_matches(
                     row_title_norm=row_title_norm,
                     row_title_key=row_title_key,
                     row_publisher_norm=row_publisher_norm,
-                    row_game_year=row_game_year,
+                    row_game_year=row_created_year,
                     row_bgg_id=row_bgg_id,
                     games_lookup=games_lookup,
                     publishers_by_game=publishers_by_game,
@@ -321,11 +331,11 @@ def resolve_matches(
         if needs_review:
             review_row = {
                 "title_id": title_id,
-                "game_id": row_dict.get("game"),
+                "game_id": row_dict.get("game_id"),
                 "game_barcode": row_dict.get("game_barcode"),
                 "title": row_dict.get("title"),
                 "publisher_name": row_dict.get("publisher_name"),
-                "game_year": row_dict.get("game_year"),
+                "created_year": row_dict.get("created_year"),
                 "original_bgg_id": row_bgg_id,
                 "new_bgg_id": new_bgg_id,
                 "match_confidence": confidence,
@@ -372,6 +382,18 @@ def resolve_matches(
         [raw_df.reset_index(drop=True), pd.DataFrame(resolved_rows)], axis=1
     )
     review_df = pd.DataFrame(review_rows)
+
+    coerce_nullable_integer_columns(result_df, ("bgg_id", "new_bgg_id"))
+    coerce_nullable_integer_columns(
+        review_df,
+        (
+            "original_bgg_id",
+            "new_bgg_id",
+            "candidate_1_id",
+            "candidate_2_id",
+            "candidate_3_id",
+        ),
+    )
     return result_df, review_df
 
 
@@ -470,7 +492,7 @@ def parse_args() -> argparse.Namespace:
         "--year-gap-penalty",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Apply penalties for large absolute year gaps between row game_year and candidate yearpublished.",
+        help="Apply penalties for large absolute year gaps between row created_year and candidate yearpublished.",
     )
     parser.add_argument(
         "--year-gap-soft-threshold",
@@ -682,8 +704,8 @@ def main() -> int:
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     review_output_path.parent.mkdir(parents=True, exist_ok=True)
-    result_df.to_csv(output_path, index=False, encoding="utf-8")
-    review_df.to_csv(review_output_path, index=False, encoding="utf-8")
+    result_df.to_csv(output_path, index=False, encoding="utf-8", sep="|")
+    review_df.to_csv(review_output_path, index=False, encoding="utf-8", sep="|")
 
     logger.info("Wrote resolved output: %s rows to %s", len(result_df), output_path)
     logger.info("Wrote review queue: %s rows to %s", len(review_df), review_output_path)

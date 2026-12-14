@@ -15,7 +15,7 @@ def test_build_cleaned_dataframe_applies_bgg_and_title_rules() -> None:
             {
                 "title": "Original A",
                 "title_id": 1,
-                "game": "g1",
+                "game_id": "g1",
                 "game_barcode": "b1",
                 "bgg_id": 10,
                 "new_bgg_id": 100,
@@ -26,7 +26,7 @@ def test_build_cleaned_dataframe_applies_bgg_and_title_rules() -> None:
             {
                 "title": "Original B",
                 "title_id": 2,
-                "game": "g2",
+                "game_id": "g2",
                 "game_barcode": "b2",
                 "bgg_id": 20,
                 "new_bgg_id": 200,
@@ -37,7 +37,7 @@ def test_build_cleaned_dataframe_applies_bgg_and_title_rules() -> None:
             {
                 "title": "Catan",
                 "title_id": 3,
-                "game": "g3",
+                "game_id": "g3",
                 "game_barcode": "b3",
                 "bgg_id": 30,
                 "new_bgg_id": 300,
@@ -48,7 +48,7 @@ def test_build_cleaned_dataframe_applies_bgg_and_title_rules() -> None:
             {
                 "title": "Tiny Epic",
                 "title_id": 4,
-                "game": "g4",
+                "game_id": "g4",
                 "game_barcode": "b4",
                 "bgg_id": 40,
                 "new_bgg_id": 400,
@@ -112,7 +112,7 @@ def test_build_cleaned_dataframe_applies_manual_title_fix_ground_truth() -> None
             {
                 "title": "Quacks",
                 "title_id": 3972,
-                "game": "g3972",
+                "game_id": "g3972",
                 "game_barcode": "b3972",
                 "bgg_id": None,
                 "new_bgg_id": 269259,
@@ -143,7 +143,7 @@ def test_build_cleaned_dataframe_keep_name_prevents_title_replacement() -> None:
             {
                 "title": "Catan",
                 "title_id": 5555,
-                "game": "g5555",
+                "game_id": "g5555",
                 "game_barcode": "b5555",
                 "bgg_id": 13,
                 "new_bgg_id": 13,
