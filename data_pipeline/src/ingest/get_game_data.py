@@ -13,16 +13,18 @@ Usage:
     python get_game_data.py [--continue-from-last]
 """
 
-from bs4 import BeautifulSoup
-import pandas as pd
+import argparse
+import csv
 import logging
 import math
-from time import sleep, time
 from pathlib import Path
-import argparse
+from time import sleep, time
+from typing import Callable, TypeVar
+
 import bs4
-import csv
 import duckdb
+import pandas as pd
+from bs4 import BeautifulSoup
 
 try:
     from ..common.bgg_http import request_bgg_xml
@@ -46,6 +48,55 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 MAX_SKIPPED_GAME_IDS = 100
+NumberT = TypeVar("NumberT", int, float)
+
+
+def _parse_optional_number(
+    value: str | None,
+    parser: Callable[[str], NumberT],
+    *,
+    game_id: str | int,
+    field: str,
+) -> NumberT | None:
+    """Parse an optional BGG numeric value with game/field context."""
+    if value is None or not value.strip():
+        return None
+    try:
+        return parser(value.strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Invalid {parser.__name__} value {value!r} for {field} "
+            f"on game ID {game_id}"
+        ) from exc
+
+
+def _parse_required_int(
+    value: str | None,
+    *,
+    game_id: str | int,
+    field: str,
+) -> int:
+    parsed = _parse_optional_number(value, int, game_id=game_id, field=field)
+    if parsed is None:
+        raise ValueError(f"Missing required integer for {field} on game ID {game_id}")
+    return parsed
+
+
+def _optional_element_number(
+    parent: bs4.element.Tag,
+    element_name: str,
+    parser: Callable[[str], NumberT],
+    *,
+    game_id: str | int,
+    field: str | None = None,
+) -> NumberT | None:
+    element = parent.find(element_name)
+    return _parse_optional_number(
+        element.get("value") if element is not None else None,
+        parser,
+        game_id=game_id,
+        field=field or element_name,
+    )
 
 
 # Keep the stage-level names available to existing callers and tests while the
@@ -137,7 +188,14 @@ def _run_game_data_ingest(
             games_xml_list = soup_xml.find_all(
                 "item", attrs={"type": ["boardgame", "boardgameexpansion"]}
             )
-            returned_game_ids = {int(game_xml["id"]) for game_xml in games_xml_list}
+            returned_game_ids = {
+                _parse_required_int(
+                    game_xml.get("id"),
+                    game_id=game_xml.get("id") or "<missing>",
+                    field="game ID",
+                )
+                for game_xml in games_xml_list
+            }
             missing_game_ids = [
                 game_id for game_id in batch_ids if game_id not in returned_game_ids
             ]
@@ -232,9 +290,15 @@ def get_boardgame_data(
 
 def extract_basic_game_info(game_xml: bs4.element.Tag):
     """Extract basic game information from BGG XML response."""
-    logger.debug(f"Extracting basic game info for {game_xml['id']}")
+    raw_game_id = game_xml.get("id")
+    game_id = _parse_required_int(
+        raw_game_id,
+        game_id=raw_game_id or "<missing>",
+        field="game ID",
+    )
+    logger.debug(f"Extracting basic game info for {game_id}")
     game_dict = {
-        "id": int(game_xml["id"]),
+        "id": game_id,
     }
     if game_xml.find("image") is not None:
         game_dict["thumbnail"] = game_xml.find("thumbnail").text
@@ -249,8 +313,7 @@ def extract_basic_game_info(game_xml: bs4.element.Tag):
         "minage",
     ]
     for vals in values_int:
-        if game_xml.find(vals) is not None:
-            game_dict[vals] = game_xml.find(vals)["value"]
+        game_dict[vals] = _optional_element_number(game_xml, vals, int, game_id=game_id)
     link_categ = [
         "boardgamecategory",
         "boardgamemechanic",
@@ -265,13 +328,16 @@ def extract_basic_game_info(game_xml: bs4.element.Tag):
     ]
     for categ in link_categ:
         game_dict[categ] = {
-            int(x["id"]): x["value"]
+            _parse_required_int(
+                x.get("id"), game_id=game_id, field=f"{categ} link ID"
+            ): x["value"]
             for x in game_xml.find_all("link", {"type": categ}, recursive=False)
         }
     stats_float = ["stddev", "median", "averageweight"]
     for stat in stats_float:
-        if game_xml.find(stat) is not None:
-            game_dict[stat] = float(game_xml.find(stat)["value"])
+        game_dict[stat] = _optional_element_number(
+            game_xml, stat, float, game_id=game_id
+        )
     stats_int = [
         "owned",
         "trading",
@@ -281,126 +347,259 @@ def extract_basic_game_info(game_xml: bs4.element.Tag):
         "numweights",
     ]
     for stat in stats_int:
-        if game_xml.find(stat) is not None:
-            game_dict[stat] = int(game_xml.find(stat)["value"])
-    if game_xml.find("comments") is not None:
-        game_dict["numratings"] = int(game_xml.find("comments")["totalitems"])
+        game_dict[stat] = _optional_element_number(game_xml, stat, int, game_id=game_id)
+    comments = game_xml.find("comments")
+    if comments is not None:
+        game_dict["numratings"] = _parse_optional_number(
+            comments.get("totalitems"), int, game_id=game_id, field="numratings"
+        )
     else:
         game_dict["numratings"] = 0
-    logger.debug(f"Successfully extracted basic game info for {game_xml['id']}")
+    logger.debug(f"Successfully extracted basic game info for {game_id}")
     return game_dict
 
 
 def extract_polls(game_dict: dict, game_xml: bs4.element.Tag):
     """Extract poll data from BGG XML."""
-    logger.debug(f"Extracting polls for {game_xml['id']}")
+    game_id = game_dict["id"]
+    logger.debug(f"Extracting polls for {game_id}")
     for poll_name in ["suggested_playerage", "language_dependence"]:
         if poll_name == "suggested_playerage":
             raw_value_col = "value"
         elif poll_name == "language_dependence":
             raw_value_col = "level"
         poll = game_xml.find("poll", attrs={"name": poll_name})
-        vote_count = int(poll.attrs["totalvotes"])
-        if vote_count > 0:
-            result_dict = {"total_votes": vote_count}
-            cum_votes = 0
-            suggested_prcnt = {}
-            suggested_prcnt_col = "value"
-            for result_val in poll.find("results").find_all("result"):
-                num_votes = int(result_val["numvotes"])
-                cum_votes += num_votes
-                cum_prcnt = round(cum_votes / vote_count * 100)
-                result_dict[result_val[raw_value_col]] = num_votes
-                sugg_prcnt_val = result_val[suggested_prcnt_col]
-                if cum_prcnt >= 75:
-                    if "75 percent" not in suggested_prcnt:
-                        suggested_prcnt["75 percent"] = sugg_prcnt_val
-                    if "50 percent" not in suggested_prcnt:
-                        suggested_prcnt["50 percent"] = sugg_prcnt_val
-                    if "25 percent" not in suggested_prcnt:
-                        suggested_prcnt["25 percent"] = sugg_prcnt_val
-                elif cum_prcnt >= 50:
-                    suggested_prcnt["50 percent"] = sugg_prcnt_val
-                    if "25 percent" not in suggested_prcnt:
-                        suggested_prcnt["25 percent"] = sugg_prcnt_val
-                elif cum_prcnt >= 25:
-                    suggested_prcnt["25 percent"] = sugg_prcnt_val
+        result_dict = {}
+        suggested_prcnt = {}
+        if poll is None:
+            logger.warning(
+                "Skipping poll %s for game ID %s: poll element is missing",
+                poll_name,
+                game_id,
+            )
         else:
-            result_dict = {}
-            suggested_prcnt = {}
+            vote_count = _parse_optional_number(
+                poll.get("totalvotes"),
+                int,
+                game_id=game_id,
+                field=f"poll {poll_name} totalvotes",
+            )
+            if vote_count is None:
+                logger.warning(
+                    "Skipping poll %s for game ID %s: totalvotes is blank",
+                    poll_name,
+                    game_id,
+                )
+            elif vote_count > 0:
+                results = poll.find("results")
+                if results is None:
+                    logger.warning(
+                        "Skipping poll %s for game ID %s: results element is missing",
+                        poll_name,
+                        game_id,
+                    )
+                    game_dict[poll_name] = result_dict
+                    game_dict[f"{poll_name}_quartiles"] = suggested_prcnt
+                    continue
+                result_rows = results.find_all("result")
+                if not result_rows:
+                    logger.warning(
+                        "Skipping poll %s for game ID %s: result rows are missing",
+                        poll_name,
+                        game_id,
+                    )
+                    game_dict[poll_name] = result_dict
+                    game_dict[f"{poll_name}_quartiles"] = suggested_prcnt
+                    continue
+
+                result_dict = {"total_votes": vote_count}
+                cum_votes = 0
+                incomplete = False
+                suggested_prcnt_col = "value"
+                for result_val in result_rows:
+                    num_votes = _parse_optional_number(
+                        result_val.get("numvotes"),
+                        int,
+                        game_id=game_id,
+                        field=f"poll {poll_name} result numvotes",
+                    )
+                    if num_votes is None:
+                        logger.warning(
+                            "Skipping poll %s for game ID %s: result numvotes is blank",
+                            poll_name,
+                            game_id,
+                        )
+                        incomplete = True
+                        break
+                    cum_votes += num_votes
+                    cum_prcnt = round(cum_votes / vote_count * 100)
+                    result_dict[result_val[raw_value_col]] = num_votes
+                    sugg_prcnt_val = result_val[suggested_prcnt_col]
+                    if cum_prcnt >= 75:
+                        if "75 percent" not in suggested_prcnt:
+                            suggested_prcnt["75 percent"] = sugg_prcnt_val
+                        if "50 percent" not in suggested_prcnt:
+                            suggested_prcnt["50 percent"] = sugg_prcnt_val
+                        if "25 percent" not in suggested_prcnt:
+                            suggested_prcnt["25 percent"] = sugg_prcnt_val
+                    elif cum_prcnt >= 50:
+                        suggested_prcnt["50 percent"] = sugg_prcnt_val
+                        if "25 percent" not in suggested_prcnt:
+                            suggested_prcnt["25 percent"] = sugg_prcnt_val
+                    elif cum_prcnt >= 25:
+                        suggested_prcnt["25 percent"] = sugg_prcnt_val
+                if incomplete:
+                    result_dict = {}
+                    suggested_prcnt = {}
         game_dict[poll_name] = result_dict
         game_dict[f"{poll_name}_quartiles"] = suggested_prcnt
-    logger.debug(f"Successfully extracted polls for {game_xml['id']}")
+    logger.debug(f"Successfully extracted polls for {game_id}")
     return game_dict
 
 
 def extract_poll_player_count(game_dict: dict, game_xml: bs4.element.Tag):
     """Extract player count recommendations from BGG XML."""
-    logger.debug(f"Extracting player count poll for {game_xml['id']}")
+    game_id = game_dict["id"]
+    logger.debug(f"Extracting player count poll for {game_id}")
     player_count_poll = game_xml.find("poll", attrs={"name": "suggested_numplayers"})
-    result_dict = {"total_votes": int(player_count_poll.attrs["totalvotes"])}
-    if result_dict["total_votes"] == 0:
-        game_dict["player_count_recs"] = {}
-        game_dict["suggested_numplayers"] = {}
-        logger.debug(f"Missing player count poll for {game_xml['id']}")
-        return game_dict
-    player_count_results = player_count_poll.find_all("results")
     game_dict["player_count_recs"] = {}
+    game_dict["suggested_numplayers"] = {}
+    if player_count_poll is None:
+        logger.warning(
+            "Skipping player-count poll for game ID %s: poll is missing", game_id
+        )
+        return game_dict
+
+    total_votes = _parse_optional_number(
+        player_count_poll.get("totalvotes"),
+        int,
+        game_id=game_id,
+        field="suggested_numplayers totalvotes",
+    )
+    if total_votes is None:
+        logger.warning(
+            "Skipping player-count poll for game ID %s: totalvotes is blank", game_id
+        )
+        return game_dict
+    if total_votes == 0:
+        logger.debug(f"Missing player count poll for {game_id}")
+        return game_dict
+
+    player_count_results = player_count_poll.find_all("results")
+    if not player_count_results:
+        logger.warning(
+            "Skipping player-count poll for game ID %s: results are missing", game_id
+        )
+        return game_dict
+
+    result_dict = {"total_votes": total_votes}
+    player_count_recs = {}
     for player_count in player_count_results:
         num_players = player_count.attrs["numplayers"]
-        player_count_values = {
-            x.attrs["value"]: int(x.attrs["numvotes"])
-            for x in player_count.find_all("result")
-        }
+        player_count_values = {}
+        for result in player_count.find_all("result"):
+            num_votes = _parse_optional_number(
+                result.get("numvotes"),
+                int,
+                game_id=game_id,
+                field=f"suggested_numplayers {num_players} numvotes",
+            )
+            if num_votes is None:
+                logger.warning(
+                    "Skipping player-count poll for game ID %s: "
+                    "numvotes is blank for %s players",
+                    game_id,
+                    num_players,
+                )
+                return game_dict
+            player_count_values[result["value"]] = num_votes
+        if not player_count_values:
+            logger.warning(
+                "Skipping player-count poll for game ID %s: no votes for %s players",
+                game_id,
+                num_players,
+            )
+            return game_dict
         play_count_rec = max(player_count_values, key=player_count_values.get)
-        if play_count_rec in game_dict["player_count_recs"]:
-            game_dict["player_count_recs"][play_count_rec].append(num_players)
+        if play_count_rec in player_count_recs:
+            player_count_recs[play_count_rec].append(num_players)
         else:
-            game_dict["player_count_recs"][play_count_rec] = [num_players]
+            player_count_recs[play_count_rec] = [num_players]
+        player_count_values["total_votes"] = sum(player_count_values.values())
         result_dict[num_players] = player_count_values
-        result_dict[num_players]["total_votes"] = sum(
-            int(x.attrs["numvotes"]) for x in player_count.find_all("result")
-        )
+
+    game_dict["player_count_recs"] = player_count_recs
     game_dict["suggested_numplayers"] = result_dict
-    logger.debug(f"Successfully extracted player count poll for {game_xml['id']}")
     return game_dict
 
 
 def extract_version_info(game_dict: dict, game_xml: bs4.element.Tag):
     """Extract version information from BGG XML."""
-    logger.debug(f"Extracting version info for {game_xml['id']}")
+    game_id = game_dict["id"]
+    logger.debug(f"Extracting version info for {game_id}")
     version_items = game_xml.find_all("item", attrs={"type": "boardgameversion"})
     version_list = []
     for vrs in version_items:
-        try:
-            version_dict = {
-                "version_id": int(vrs["id"]),
-                "width": round(float(vrs.find("width")["value"])),
-                "length": round(float(vrs.find("length")["value"])),
-                "depth": round(float(vrs.find("depth")["value"])),
-                "year_published": round(float(vrs.find("yearpublished")["value"])),
-            }
-            if vrs.find("thumbnail") is not None:
-                version_dict["thumbnail"] = vrs.find("thumbnail").text
-                version_dict["image"] = vrs.find("image").text
-            if vrs.find("link", attrs={"type": "language"}) is not None:
-                version_dict["language"] = vrs.find("link", attrs={"type": "language"})[
-                    "value"
-                ].lower()
-            if vrs.find("name", attrs={"type": "primary"}) is not None:
-                version_dict["version_nickname"] = vrs.find(
-                    "name", attrs={"type": "primary"}
-                )["value"]
-            if version_dict["width"] > 0:
-                version_list.append(version_dict)
-        except TypeError as e:
-            logger.error(
-                f"TypeError processing version for game ID {game_xml['id']}: {str(e)}"
+        version_id = _parse_required_int(
+            vrs.get("id"), game_id=game_id, field="version ID"
+        )
+        version_dict = {
+            "version_id": version_id,
+            "width": _optional_element_number(
+                vrs,
+                "width",
+                float,
+                game_id=game_id,
+                field=f"version {version_id} width",
+            ),
+            "length": _optional_element_number(
+                vrs,
+                "length",
+                float,
+                game_id=game_id,
+                field=f"version {version_id} length",
+            ),
+            "depth": _optional_element_number(
+                vrs,
+                "depth",
+                float,
+                game_id=game_id,
+                field=f"version {version_id} depth",
+            ),
+            "year_published": _optional_element_number(
+                vrs,
+                "yearpublished",
+                float,
+                game_id=game_id,
+                field=f"version {version_id} yearpublished",
+            ),
+        }
+        for field in ("width", "length", "depth", "year_published"):
+            if version_dict[field] is not None:
+                version_dict[field] = round(version_dict[field])
+        if vrs.find("thumbnail") is not None:
+            version_dict["thumbnail"] = vrs.find("thumbnail").text
+            version_dict["image"] = vrs.find("image").text
+        if vrs.find("link", attrs={"type": "language"}) is not None:
+            version_dict["language"] = vrs.find("link", attrs={"type": "language"})[
+                "value"
+            ].lower()
+        if vrs.find("name", attrs={"type": "primary"}) is not None:
+            version_dict["version_nickname"] = vrs.find(
+                "name", attrs={"type": "primary"}
+            )["value"]
+        if version_dict["width"] is None:
+            logger.debug(
+                "Skipping version %s for game ID %s: width is missing",
+                version_id,
+                game_id,
             )
-            raise
-    if len(version_list) > 0:
+            continue
+        if version_dict["width"] > 0:
+            version_list.append(version_dict)
+    if version_list:
         game_dict["versions"] = version_list
-    logger.debug(f"Successfully extracted version info for {game_xml['id']}")
+    logger.debug(f"Successfully extracted version info for {game_id}")
     return game_dict
 
 

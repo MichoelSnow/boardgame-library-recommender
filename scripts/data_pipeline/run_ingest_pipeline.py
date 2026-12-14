@@ -851,6 +851,22 @@ def main() -> int:
                     f"max_attempts_reached_post_failure (limit={args.max_stage_attempts})"
                 ),
             )
+        if (
+            stage.name == "get_game_data"
+            and "--continue-from-last" not in stage.command
+        ):
+            retry_stage = Stage(
+                name=stage.name,
+                command=[*stage.command, "--continue-from-last"],
+            )
+            selected_stages = [
+                retry_stage if selected_stage.name == stage.name else selected_stage
+                for selected_stage in selected_stages
+            ]
+            logger.info(
+                "Retrying stage %s from the game-data store created by this run.",
+                stage.name,
+            )
         logger.info(
             "Retrying stage %s in %d seconds.", stage.name, args.retry_delay_seconds
         )

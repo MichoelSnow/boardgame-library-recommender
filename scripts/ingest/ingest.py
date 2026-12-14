@@ -695,7 +695,8 @@ def list_artifacts(profile: Profile) -> int:
         "if [ -d /app/data/ingest ]; then "
         "find /app/data/ingest -maxdepth 2 -type f "
         "\\( -name 'boardgame_ranks_*' -o -name 'boardgame_data_*' "
-        "-o -name 'boardgame_ratings_*' -o -name 'user_collections_*' \\) -print; "
+        "-o -name 'boardgame_ratings_*' -o -name 'user_collections_*' \\) "
+        "-exec du -h {} + | sort -hr; "
         "fi",
     ]
     return _run(command, profile).returncode
