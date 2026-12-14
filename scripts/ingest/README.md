@@ -33,6 +33,9 @@ scripts/ingest/ingest.sh --target <local|remote|fly> export \
   [--keep-parts] [--overwrite]
 ```
 
+For `local` and `remote`, `list` prints matching ingest artifacts with
+human-readable sizes, largest first. This includes game-data DuckDB WAL files.
+
 For `local` and `remote`, the `logs` command writes Docker output—including
 orchestrator and stage application logs—to a timestamped file under
 `logs/deploy/` and prints only the file path. It does not print the log

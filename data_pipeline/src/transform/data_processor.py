@@ -91,11 +91,12 @@ def save_basic_info(
     # Games with rank 0 should be nan
     df_merged.loc[df_merged["rank"] == 0, "rank"] = pd.NA
 
-    # Covert columns to int
+    # Convert columns to nullable integers
     for col in int_cols:
         if col not in df_merged.columns:
             df_merged[col] = pd.NA
-        df_merged[col] = df_merged[col].fillna(value=pd.NA).astype(pd.Int64Dtype())
+
+        df_merged[col] = pd.to_numeric(df_merged[col], errors="raise").astype("Int64")
 
     # Convert columns to float
     for col in float_cols:

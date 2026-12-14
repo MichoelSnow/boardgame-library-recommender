@@ -46,6 +46,9 @@ interface and target-specific options.
   - A failed or incomplete state resumes from the first incomplete stage, including the new game-data DuckDB.
   - Ratings continue from the existing ratings DuckDB and refresh only stale games.
   - Game IDs missing from an otherwise valid BGG response are logged and skipped; the stage fails at 100 skipped IDs.
+  - Blank optional numeric XML values are treated as missing. Polls with
+    incomplete vote counts and versions without width are skipped; nonblank
+    invalid numeric values raise an error with game and field context.
   - After the game-data stage succeeds, superseded ranks CSVs, game-data DuckDB files, and orphaned WAL files are removed before ratings begins; the latest ranks and game-data files are retained.
   - `--reset-state` remains available to force a new run manually.
 

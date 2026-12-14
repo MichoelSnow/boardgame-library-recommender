@@ -422,6 +422,10 @@ const BrowseHeader = ({
       {searchOpen ? (
         <TextField
           autoFocus
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="none"
+          spellCheck={false}
           size="small"
           label="Search Games"
           value={inputValue}
