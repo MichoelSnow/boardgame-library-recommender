@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 REQUIRED_COLUMNS = {
     "title",
     "title_id",
-    "game",
+    "game_id",
     "game_barcode",
     "bgg_id",
     "new_bgg_id",
@@ -31,7 +31,7 @@ REQUIRED_COLUMNS = {
 OUTPUT_COLUMNS = [
     "title",
     "title_id",
-    "game",
+    "game_id",
     "game_barcode",
     "bgg_id",
     "match",
@@ -377,7 +377,7 @@ def main() -> int:
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    cleaned_df.to_csv(output_path, index=False)
+    cleaned_df.to_csv(output_path, index=False, sep="|")
     logger.info("Wrote cleaned output to %s (%s rows)", output_path, len(cleaned_df))
     return 0
 
