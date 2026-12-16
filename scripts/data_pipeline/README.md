@@ -112,6 +112,18 @@ these values with `--user-collection-coverage-percent`,
 stage retries are idempotent. Direct stage-module use of `--additional-users`
 continues to append the next-ranked users intentionally.
 
+The collection store keeps the complete ranking and reuses it when the
+SHA-256 fingerprint of the canonical `(username, rating_count)` input is
+unchanged. When the input changes, it rebuilds the ranking and adds only users
+whose collection is not already in the queue. Rank changes do not by themselves
+trigger downloads. Add `--user-collection-refresh` to re-download completed
+collections when rating counts change beyond
+`--user-collection-refresh-threshold-percent` (default 10%). That mode also
+retries `too_large` and `invalid_user` states on every refresh run; normal runs
+leave those terminal states alone.
+Collection runs continue the latest collection store by default; the direct
+stage module accepts `--start-new` to create a separate artifact.
+
 ## `profile_ingest_stage.py`
 - What it does:
   - Profiles an ingest-stage command with `time -v`.

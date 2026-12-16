@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -403,9 +404,10 @@ def _user_collection_arguments(args: argparse.Namespace) -> list[str]:
         args.user_collection_coverage_percent,
         args.user_collection_max_users,
         args.user_collection_additional_users,
+        args.user_collection_refresh_threshold_percent,
     )
     if args.mode != "user-collections":
-        if any(value is not None for value in values):
+        if args.user_collection_refresh or any(value is not None for value in values):
             raise OperatorError(
                 "user collection arguments require the user-collections run mode"
             )
@@ -442,6 +444,22 @@ def _user_collection_arguments(args: argparse.Namespace) -> list[str]:
             [
                 "--user-collection-additional-users",
                 str(args.user_collection_additional_users),
+            ]
+        )
+    if args.user_collection_refresh_threshold_percent is not None and (
+        not math.isfinite(args.user_collection_refresh_threshold_percent)
+        or args.user_collection_refresh_threshold_percent < 0
+    ):
+        raise OperatorError(
+            "--user-collection-refresh-threshold-percent must be a finite non-negative number"
+        )
+    if args.user_collection_refresh:
+        arguments.append("--user-collection-refresh")
+    if args.user_collection_refresh_threshold_percent is not None:
+        arguments.extend(
+            [
+                "--user-collection-refresh-threshold-percent",
+                str(args.user_collection_refresh_threshold_percent),
             ]
         )
     return arguments
@@ -751,6 +769,8 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     run_parser.add_argument("--user-collection-batch-size", type=int)
+    run_parser.add_argument("--user-collection-refresh", action="store_true")
+    run_parser.add_argument("--user-collection-refresh-threshold-percent", type=float)
     user_collection_selection = run_parser.add_mutually_exclusive_group()
     user_collection_selection.add_argument(
         "--user-collection-coverage-percent", type=float

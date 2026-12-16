@@ -9,8 +9,11 @@ pending work safely.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import heapq
 import logging
+import math
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -41,6 +44,7 @@ COLLECTION_URL = "https://boardgamegeek.com/xmlapi2/collection"
 REQUEST_TIMEOUT_SECONDS = 30
 DEFAULT_BATCH_SIZE = 100
 DEFAULT_COVERAGE_PERCENT = 90.0
+DEFAULT_REFRESH_THRESHOLD_PERCENT = 10.0
 MIN_REQUEST_INTERVAL_SECONDS = 6.0
 INITIAL_PENDING_RETRY_SECONDS = 15.0
 MAX_PENDING_RETRY_SECONDS = 300.0
@@ -61,6 +65,7 @@ def _validate_selection_options(
     coverage_percent: float | None,
     max_users: int | None,
     additional_users: int | None,
+    refresh_threshold_percent: float,
     batch_size: int,
 ) -> None:
     selection_values = [coverage_percent, max_users, additional_users]
@@ -74,6 +79,10 @@ def _validate_selection_options(
         raise ValueError("max_users must be at least 1")
     if additional_users is not None and additional_users < 1:
         raise ValueError("additional_users must be at least 1")
+    if not math.isfinite(refresh_threshold_percent) or refresh_threshold_percent < 0:
+        raise ValueError(
+            "refresh_threshold_percent must be a finite non-negative number"
+        )
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
 
@@ -101,6 +110,21 @@ def _initialize_collection_store(connection: duckdb.DuckDBPyConnection) -> None:
             next_attempt_at TEXT,
             completed_at TEXT,
             updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ranked_users (
+            username TEXT PRIMARY KEY,
+            rating_count BIGINT NOT NULL,
+            selection_rank BIGINT NOT NULL,
+            cumulative_rating_count BIGINT NOT NULL,
+            total_rating_count BIGINT NOT NULL,
+            coverage_percent DOUBLE NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS collection_refresh_baselines (
+            username TEXT PRIMARY KEY,
+            rating_count BIGINT NOT NULL,
+            last_fetched_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS user_collection_items (
@@ -137,6 +161,17 @@ def _initialize_collection_store(connection: duckdb.DuckDBPyConnection) -> None:
             ON user_collection_items(game_id);
         """
     )
+    if _get_metadata(connection).get("refresh_baseline_version") != "1":
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO collection_refresh_baselines
+                (username, rating_count, last_fetched_at)
+            SELECT username, rating_count, COALESCE(completed_at, updated_at)
+            FROM collection_users
+            WHERE status = 'complete'
+            """
+        )
+        _set_metadata(connection, {"refresh_baseline_version": "1"})
 
 
 def _set_metadata(
@@ -186,85 +221,50 @@ def _log_collection_progress(
 
 def _populate_selected_users(
     connection: duckdb.DuckDBPyConnection,
-    ratings_db_path: Path,
     *,
     coverage_percent: float | None,
     max_users: int | None,
     additional_users: int | None = None,
     existing_user_count: int = 0,
 ) -> int:
-    """Populate selection and status rows without materializing users in Python."""
-    ratings_db_literal = str(ratings_db_path).replace("'", "''")
-    logger.info(
-        "Building collection user queue from ratings DuckDB: %s", ratings_db_path
-    )
-    connection.execute(f"ATTACH '{ratings_db_literal}' AS ratings_source (READ_ONLY)")
-    try:
-        if max_users is not None:
-            if existing_user_count:
-                selection_filter = "selection_rank > ? AND selection_rank <= ?"
-                selection_parameters: list[object] = [
-                    existing_user_count,
-                    max_users,
-                ]
-            else:
-                selection_filter = "selection_rank <= ?"
-                selection_parameters = [max_users]
-        elif additional_users is not None:
-            selection_filter = "selection_rank > ? AND selection_rank <= ?"
-            selection_parameters = [
-                existing_user_count,
-                existing_user_count + additional_users,
-            ]
-        else:
-            selection_filter = (
-                "cumulative_rating_count - rating_count < total_rating_count * ? / 100"
-            )
-            selection_parameters = [coverage_percent]
-
-        connection.execute(
-            f"""
-            INSERT INTO collection_users (
-                username, rating_count, selection_rank, cumulative_rating_count,
-                total_rating_count, coverage_percent, status, updated_at
-            )
-            WITH user_counts AS (
-                SELECT
-                    username,
-                    COUNT(game_id) AS rating_count
-                FROM ratings_source.main.boardgame_ratings
-                WHERE username IS NOT NULL AND trim(username) <> ''
-                GROUP BY username
-            ), ranked_users AS (
-                SELECT
-                    username,
-                    rating_count,
-                    SUM(rating_count) OVER () AS total_rating_count,
-                    SUM(rating_count) OVER (
-                        ORDER BY rating_count DESC, username
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                    ) AS cumulative_rating_count,
-                    ROW_NUMBER() OVER (
-                        ORDER BY rating_count DESC, username
-                    ) AS selection_rank
-                FROM user_counts
-            )
-            SELECT
-                username,
-                rating_count,
-                selection_rank,
-                cumulative_rating_count,
-                total_rating_count,
-                cumulative_rating_count * 100.0 / total_rating_count,
-                'pending',
-                ?
-            FROM ranked_users
-            WHERE {selection_filter}
-            """,
-            [_utc_now_iso(), *selection_parameters],
+    """Add selected ranked users whose collection has not been queued yet."""
+    if max_users is not None:
+        selection_filter = "ranked.selection_rank <= ?"
+        selection_parameters: list[object] = [max_users]
+    elif additional_users is not None:
+        selection_filter = "ranked.selection_rank <= ?"
+        selection_parameters = [existing_user_count + additional_users]
+    else:
+        selection_filter = (
+            "ranked.cumulative_rating_count - ranked.rating_count "
+            "< ranked.total_rating_count * ? / 100"
         )
-    finally:
-        connection.execute("DETACH ratings_source")
+        selection_parameters = [coverage_percent]
+
+    connection.execute(
+        f"""
+        INSERT INTO collection_users (
+            username, rating_count, selection_rank, cumulative_rating_count,
+            total_rating_count, coverage_percent, status, updated_at
+        )
+        SELECT
+            ranked.username,
+            ranked.rating_count,
+            ranked.selection_rank,
+            ranked.cumulative_rating_count,
+            ranked.total_rating_count,
+            ranked.coverage_percent,
+            'pending',
+            ?
+        FROM ranked_users AS ranked
+        WHERE {selection_filter}
+          AND NOT EXISTS (
+              SELECT 1 FROM collection_users AS existing
+              WHERE existing.username = ranked.username
+          )
+        """,
+        [_utc_now_iso(), *selection_parameters],
+    )
 
     selected_count, selected_ratings, total_ratings, achieved_coverage = (
         connection.execute(
@@ -288,16 +288,242 @@ def _populate_selected_users(
     return int(selected_count)
 
 
+def _refresh_ranked_user_snapshot(
+    connection: duckdb.DuckDBPyConnection, ratings_db_path: Path
+) -> bool:
+    """Reuse the stored ranking when its canonical user-count input is unchanged."""
+    ratings_db_literal = str(ratings_db_path).replace("'", "''")
+    logger.info(
+        "Checking ranked-user fingerprint from ratings DuckDB: %s", ratings_db_path
+    )
+    connection.execute(f"ATTACH '{ratings_db_literal}' AS ratings_source (READ_ONLY)")
+    try:
+        cursor = connection.execute(
+            """
+            SELECT username, COUNT(game_id) AS rating_count
+            FROM ratings_source.main.boardgame_ratings
+            WHERE username IS NOT NULL AND trim(username) <> ''
+            GROUP BY username
+            ORDER BY username
+            """
+        )
+        digest = hashlib.sha256()
+        ranked_user_count = 0
+        while rows := cursor.fetchmany(10_000):
+            for username, rating_count in rows:
+                username_bytes = str(username).encode("utf-8")
+                digest.update(len(username_bytes).to_bytes(8, "big"))
+                digest.update(username_bytes)
+                digest.update(int(rating_count).to_bytes(8, "big"))
+                ranked_user_count += 1
+        fingerprint = digest.hexdigest()
+
+        metadata = _get_metadata(connection)
+        stored_count = metadata.get("ranked_user_count")
+        stored_fingerprint = metadata.get("ratings_user_count_fingerprint")
+        actual_snapshot_count = int(
+            connection.execute("SELECT COUNT(*) FROM ranked_users").fetchone()[0]
+        )
+        if (
+            stored_fingerprint == fingerprint
+            and stored_count == str(ranked_user_count)
+            and actual_snapshot_count == ranked_user_count
+        ):
+            logger.info(
+                "Reusing saved ranked-user list (%d users; fingerprint unchanged)",
+                ranked_user_count,
+            )
+            changed = False
+        else:
+            connection.execute("DELETE FROM ranked_users")
+            connection.execute(
+                """
+                INSERT INTO ranked_users (
+                    username, rating_count, selection_rank,
+                    cumulative_rating_count, total_rating_count, coverage_percent
+                )
+                WITH user_counts AS (
+                    SELECT username, COUNT(game_id) AS rating_count
+                    FROM ratings_source.main.boardgame_ratings
+                    WHERE username IS NOT NULL AND trim(username) <> ''
+                    GROUP BY username
+                ), ranked AS (
+                    SELECT
+                        username,
+                        rating_count,
+                        SUM(rating_count) OVER () AS total_rating_count,
+                        SUM(rating_count) OVER (
+                            ORDER BY rating_count DESC, username
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                        ) AS cumulative_rating_count,
+                        ROW_NUMBER() OVER (
+                            ORDER BY rating_count DESC, username
+                        ) AS selection_rank
+                    FROM user_counts
+                )
+                SELECT
+                    username,
+                    rating_count,
+                    selection_rank,
+                    cumulative_rating_count,
+                    total_rating_count,
+                    cumulative_rating_count * 100.0 / total_rating_count
+                FROM ranked
+                """
+            )
+            connection.execute(
+                """
+                UPDATE collection_users AS existing
+                SET rating_count = (
+                        SELECT ranked.rating_count FROM ranked_users AS ranked
+                        WHERE ranked.username = existing.username
+                    ),
+                    selection_rank = (
+                        SELECT ranked.selection_rank FROM ranked_users AS ranked
+                        WHERE ranked.username = existing.username
+                    ),
+                    cumulative_rating_count = (
+                        SELECT ranked.cumulative_rating_count
+                        FROM ranked_users AS ranked
+                        WHERE ranked.username = existing.username
+                    ),
+                    total_rating_count = (
+                        SELECT ranked.total_rating_count FROM ranked_users AS ranked
+                        WHERE ranked.username = existing.username
+                    ),
+                    coverage_percent = (
+                        SELECT ranked.coverage_percent FROM ranked_users AS ranked
+                        WHERE ranked.username = existing.username
+                    )
+                WHERE EXISTS (
+                    SELECT 1 FROM ranked_users AS ranked
+                    WHERE ranked.username = existing.username
+                )
+                """
+            )
+            connection.execute(
+                """
+                UPDATE collection_users AS existing
+                SET rating_count = 0
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM ranked_users AS ranked
+                    WHERE ranked.username = existing.username
+                )
+                """
+            )
+            _set_metadata(
+                connection,
+                {
+                    "ratings_user_count_fingerprint": fingerprint,
+                    "ranked_user_count": str(ranked_user_count),
+                },
+            )
+            logger.info(
+                "Rebuilt ranked-user list (%d users; ratings fingerprint changed)",
+                ranked_user_count,
+            )
+            changed = True
+    finally:
+        connection.execute("DETACH ratings_source")
+    return changed
+
+
+def _queue_collection_refreshes(
+    connection: duckdb.DuckDBPyConnection,
+    threshold_percent: float,
+    refresh_cycle_id: str,
+) -> tuple[int, int]:
+    """Requeue changed complete users and retry terminal users in refresh mode."""
+    metadata = _get_metadata(connection)
+    retry_terminal_users = (
+        metadata.get("last_terminal_refresh_cycle_id") != refresh_cycle_id
+    )
+    connection.execute("DROP TABLE IF EXISTS collection_refresh_candidates")
+    connection.execute(
+        """
+        CREATE TEMP TABLE collection_refresh_candidates AS
+        SELECT existing.username
+        FROM collection_users AS existing
+        LEFT JOIN ranked_users AS ranked USING (username)
+        LEFT JOIN collection_refresh_baselines AS baseline USING (username)
+        WHERE (
+                existing.status IN ('too_large', 'invalid_user')
+                AND ?
+           )
+           OR (
+                existing.status = 'complete'
+                AND (
+                    baseline.username IS NULL
+                    OR (
+                        baseline.rating_count = 0
+                        AND COALESCE(ranked.rating_count, 0) > 0
+                    )
+                    OR (
+                        baseline.rating_count > 0
+                        AND ABS(
+                            COALESCE(ranked.rating_count, 0)
+                            - baseline.rating_count
+                        ) * 100.0 / baseline.rating_count > ?
+                    )
+                )
+           )
+        """,
+        [retry_terminal_users, threshold_percent],
+    )
+    changed_count = int(
+        connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM collection_refresh_candidates AS candidate
+            JOIN collection_users AS existing USING (username)
+            WHERE existing.status = 'complete'
+            """
+        ).fetchone()[0]
+    )
+    terminal_count = int(
+        connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM collection_refresh_candidates AS candidate
+            JOIN collection_users AS existing USING (username)
+            WHERE existing.status IN ('too_large', 'invalid_user')
+            """
+        ).fetchone()[0]
+    )
+    connection.execute(
+        """
+        DELETE FROM user_collection_items
+        WHERE username IN (SELECT username FROM collection_refresh_candidates)
+        """
+    )
+    connection.execute(
+        """
+        UPDATE collection_users
+        SET status = 'pending', attempts = 0, last_http_status = NULL,
+            last_message = NULL, last_error = NULL, next_attempt_at = NULL,
+            completed_at = NULL, updated_at = ?
+        WHERE username IN (SELECT username FROM collection_refresh_candidates)
+        """,
+        [_utc_now_iso()],
+    )
+    connection.execute("DROP TABLE collection_refresh_candidates")
+    _set_metadata(
+        connection,
+        {"last_terminal_refresh_cycle_id": refresh_cycle_id},
+    )
+    logger.info(
+        "Refresh mode queued %d users over the rating-count cutoff and %d terminal users",
+        changed_count,
+        terminal_count,
+    )
+    return changed_count, terminal_count
+
+
 def _collection_user_counts(
     connection: duckdb.DuckDBPyConnection,
-) -> tuple[int, int]:
-    count, max_selection_rank = connection.execute(
-        """
-        SELECT COUNT(*), COALESCE(MAX(selection_rank), 0)
-        FROM collection_users
-        """
-    ).fetchone()
-    return int(count), int(max_selection_rank)
+) -> int:
+    count = connection.execute("SELECT COUNT(*) FROM collection_users").fetchone()[0]
+    return int(count)
 
 
 def _reset_failed_users(connection: duckdb.DuckDBPyConnection) -> None:
@@ -559,6 +785,9 @@ def _find_or_create_store(
     additional_users: int | None,
     selection_mode: str,
     selection_value: float | int,
+    refresh_collections: bool,
+    refresh_threshold_percent: float,
+    refresh_cycle_id: str,
 ) -> tuple[Path, duckdb.DuckDBPyConnection]:
     collections_dir.mkdir(parents=True, exist_ok=True)
     existing_files = list(collections_dir.glob("user_collections_*.duckdb"))
@@ -570,96 +799,38 @@ def _find_or_create_store(
     if existing_store is not None:
         connection = duckdb.connect(str(existing_store))
         _initialize_collection_store(connection)
-        metadata = _get_metadata(connection)
-        if metadata.get("source_ratings_db") == str(ratings_db_path):
-            _reset_failed_users(connection)
-            existing_user_count, existing_selection_rank = _collection_user_counts(
-                connection
-            )
-            if max_users is not None:
-                selected_user_count = existing_user_count
-                if existing_selection_rank < max_users:
-                    selected_user_count = _populate_selected_users(
-                        connection,
-                        ratings_db_path,
-                        coverage_percent=None,
-                        max_users=max_users,
-                        additional_users=None,
-                        existing_user_count=existing_selection_rank,
-                    )
-                _set_metadata(
-                    connection,
-                    {
-                        "selection_mode": selection_mode,
-                        "selection_value": str(selection_value),
-                        "selected_user_count": str(selected_user_count),
-                        "updated_at_utc": _utc_now_iso(),
-                    },
-                )
-                metadata.update(
-                    {
-                        "selection_mode": selection_mode,
-                        "selection_value": str(selection_value),
-                    }
-                )
-                added_count = selected_user_count - existing_user_count
-                if added_count:
-                    logger.info(
-                        "Added %d users to existing collection queue "
-                        "(%d total; target=%d)",
-                        added_count,
-                        selected_user_count,
-                        max_users,
-                    )
-                else:
-                    logger.info(
-                        "Existing collection queue already has %d users; "
-                        "max-users target is %d",
-                        existing_user_count,
-                        max_users,
-                    )
-            elif additional_users is not None:
-                selected_user_count = _populate_selected_users(
-                    connection,
-                    ratings_db_path,
-                    coverage_percent=None,
-                    max_users=None,
-                    additional_users=additional_users,
-                    existing_user_count=existing_selection_rank,
-                )
-                _set_metadata(
-                    connection,
-                    {
-                        "selection_mode": selection_mode,
-                        "selection_value": str(selection_value),
-                        "selected_user_count": str(selected_user_count),
-                        "updated_at_utc": _utc_now_iso(),
-                    },
-                )
-                metadata.update(
-                    {
-                        "selection_mode": selection_mode,
-                        "selection_value": str(selection_value),
-                    }
-                )
-                logger.info(
-                    "Added %d users to existing collection queue (%d total)",
-                    selected_user_count - existing_user_count,
-                    selected_user_count,
-                )
-            connection.commit()
-            logger.info(
-                "Continuing from user collections DuckDB: %s (selection=%s %s)",
-                existing_store,
-                metadata.get("selection_mode", "unknown"),
-                metadata.get("selection_value", "unknown"),
-            )
-            return existing_store, connection
-        logger.info(
-            "Latest user collections artifact belongs to a different ratings file; "
-            "starting a new collection artifact."
+        _refresh_ranked_user_snapshot(connection, ratings_db_path)
+        _reset_failed_users(connection)
+        existing_user_count = _collection_user_counts(connection)
+        selected_user_count = _populate_selected_users(
+            connection,
+            coverage_percent=coverage_percent,
+            max_users=max_users,
+            additional_users=additional_users,
+            existing_user_count=existing_user_count,
         )
-        connection.close()
+        if refresh_collections:
+            _queue_collection_refreshes(
+                connection, refresh_threshold_percent, refresh_cycle_id
+            )
+        _set_metadata(
+            connection,
+            {
+                "source_ratings_db": str(ratings_db_path),
+                "selection_mode": selection_mode,
+                "selection_value": str(selection_value),
+                "selected_user_count": str(selected_user_count),
+                "updated_at_utc": _utc_now_iso(),
+            },
+        )
+        connection.commit()
+        logger.info(
+            "Continuing from user collections DuckDB: %s (selection=%s %s)",
+            existing_store,
+            selection_mode,
+            selection_value,
+        )
+        return existing_store, connection
 
     store_timestamp = int(time() * 1000)
     store_path = collections_dir / f"user_collections_{store_timestamp}.duckdb"
@@ -668,13 +839,17 @@ def _find_or_create_store(
         store_path = collections_dir / f"user_collections_{store_timestamp}.duckdb"
     connection = duckdb.connect(str(store_path))
     _initialize_collection_store(connection)
+    _refresh_ranked_user_snapshot(connection, ratings_db_path)
     selected_user_count = _populate_selected_users(
         connection,
-        ratings_db_path,
         coverage_percent=coverage_percent,
         max_users=max_users,
         additional_users=additional_users,
     )
+    if refresh_collections:
+        _queue_collection_refreshes(
+            connection, refresh_threshold_percent, refresh_cycle_id
+        )
     _set_metadata(
         connection,
         {
@@ -815,6 +990,16 @@ def _process_batch(
                 http_status=response.status_code if response is not None else None,
                 message=result.message,
                 completed_at=_utc_now_iso(),
+            )
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO collection_refresh_baselines
+                    (username, rating_count, last_fetched_at)
+                SELECT username, rating_count, ?
+                FROM collection_users
+                WHERE username = ?
+                """,
+                [_utc_now_iso(), username],
             )
             connection.commit()
             logger.info(
@@ -970,17 +1155,21 @@ def ingest_user_collections(
     *,
     ratings_db_path: Path,
     collections_dir: Path,
-    continue_from_last: bool = False,
+    continue_from_last: bool = True,
     batch_size: int = DEFAULT_BATCH_SIZE,
     coverage_percent: float | None = DEFAULT_COVERAGE_PERCENT,
     max_users: int | None = None,
     additional_users: int | None = None,
+    refresh_collections: bool = False,
+    refresh_threshold_percent: float = DEFAULT_REFRESH_THRESHOLD_PERCENT,
+    refresh_cycle_id: str | None = None,
 ) -> Path:
     """Ingest selected users' complete collections into a DuckDB artifact."""
     logger.info(
         "Starting user collection ingestion (ratings_db=%s, collections_dir=%s, "
         "continue_from_last=%s, batch_size=%d, coverage_percent=%s, max_users=%s, "
-        "additional_users=%s, "
+        "additional_users=%s, refresh_collections=%s, "
+        "refresh_threshold_percent=%.2f, "
         "request_interval=%.1fs)",
         ratings_db_path,
         collections_dir,
@@ -989,15 +1178,21 @@ def ingest_user_collections(
         coverage_percent,
         max_users,
         additional_users,
+        refresh_collections,
+        refresh_threshold_percent,
         MIN_REQUEST_INTERVAL_SECONDS,
     )
     _validate_selection_options(
         coverage_percent=coverage_percent,
         max_users=max_users,
         additional_users=additional_users,
+        refresh_threshold_percent=refresh_threshold_percent,
         batch_size=batch_size,
     )
+    if refresh_collections and not continue_from_last:
+        raise ValueError("refresh_collections requires continuing the latest store")
     ratings_db_path = ratings_db_path.resolve()
+    refresh_cycle_id = refresh_cycle_id or uuid.uuid4().hex
     if max_users is not None:
         selection_mode = "max_users"
         selection_value: float | int = max_users
@@ -1016,6 +1211,9 @@ def ingest_user_collections(
         additional_users=additional_users,
         selection_mode=selection_mode,
         selection_value=selection_value,
+        refresh_collections=refresh_collections,
+        refresh_threshold_percent=refresh_threshold_percent,
+        refresh_cycle_id=refresh_cycle_id,
     )
 
     failed_count = 0
@@ -1057,7 +1255,20 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Fetch selected BGG user collections after ratings ingestion."
     )
-    parser.add_argument("--continue-from-last", action="store_true")
+    store_mode = parser.add_mutually_exclusive_group()
+    store_mode.add_argument(
+        "--continue-from-last",
+        dest="continue_from_last",
+        action="store_true",
+        help="Continue the latest collection store (the default).",
+    )
+    store_mode.add_argument(
+        "--start-new",
+        dest="continue_from_last",
+        action="store_false",
+        help="Create a new collection store instead of reusing the latest one.",
+    )
+    parser.set_defaults(continue_from_last=True)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
@@ -1076,6 +1287,24 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="Add this many users after the users already selected in the collection DuckDB.",
     )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help=(
+            "Refresh completed collections over the rating-count cutoff and "
+            "retry terminal users."
+        ),
+    )
+    parser.add_argument(
+        "--refresh-threshold-percent",
+        type=float,
+        default=DEFAULT_REFRESH_THRESHOLD_PERCENT,
+        help=(
+            "Rating-count change required to refresh a completed collection "
+            "(default: 10)."
+        ),
+    )
+    parser.add_argument("--refresh-cycle-id", help=argparse.SUPPRESS)
     parser.add_argument("--ratings-db", type=Path)
     parser.add_argument("--collections-dir", type=Path)
     return parser.parse_args()
@@ -1104,6 +1333,9 @@ def main() -> int:
         ),
         max_users=args.max_users,
         additional_users=args.additional_users,
+        refresh_collections=args.refresh,
+        refresh_threshold_percent=args.refresh_threshold_percent,
+        refresh_cycle_id=args.refresh_cycle_id,
     )
     return 0
 

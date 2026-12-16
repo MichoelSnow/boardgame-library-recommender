@@ -280,7 +280,11 @@ run_command() {
       collection_command="$PIPELINE_COMMAND --include-user-collections --only-stage get_user_collections"
       while [ "$#" -gt 0 ]; do
         case "$1" in
-          --user-collection-batch-size|--user-collection-coverage-percent|--user-collection-max-users|--user-collection-additional-users)
+          --user-collection-refresh)
+            collection_command="$collection_command $1"
+            shift
+            ;;
+          --user-collection-batch-size|--user-collection-coverage-percent|--user-collection-max-users|--user-collection-additional-users|--user-collection-refresh-threshold-percent)
             [ "$#" -ge 2 ] || { usage; exit 1; }
             case "$2" in
               ""|*[!0-9.]* )

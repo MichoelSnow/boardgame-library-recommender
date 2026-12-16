@@ -15,6 +15,30 @@ def _response(status_code: int, content: bytes, headers: dict[str, str] | None =
     return response
 
 
+def _find_store(
+    collections_dir: Path,
+    ratings_path: Path,
+    *,
+    max_users: int,
+    continue_from_last: bool = True,
+    refresh: bool = False,
+    refresh_cycle_id: str = "test-run",
+):
+    return get_user_collections._find_or_create_store(
+        collections_dir,
+        ratings_path,
+        continue_from_last=continue_from_last,
+        coverage_percent=None,
+        max_users=max_users,
+        additional_users=None,
+        selection_mode="max_users",
+        selection_value=max_users,
+        refresh_collections=refresh,
+        refresh_threshold_percent=10.0,
+        refresh_cycle_id=refresh_cycle_id,
+    )
+
+
 def test_populate_selected_users_counts_each_rating_row(tmp_path: Path):
     ratings_path = tmp_path / "ratings.duckdb"
     ratings_connection = duckdb.connect(str(ratings_path))
@@ -35,9 +59,11 @@ def test_populate_selected_users_counts_each_rating_row(tmp_path: Path):
 
     collections_connection = duckdb.connect(str(tmp_path / "collections.duckdb"))
     get_user_collections._initialize_collection_store(collections_connection)
+    assert get_user_collections._refresh_ranked_user_snapshot(
+        collections_connection, ratings_path
+    )
     selected_count = get_user_collections._populate_selected_users(
         collections_connection,
-        ratings_path,
         coverage_percent=75,
         max_users=None,
     )
@@ -78,11 +104,13 @@ def test_populate_selected_users_appends_additional_ranked_users(tmp_path: Path)
 
     collections_connection = duckdb.connect(str(tmp_path / "collections.duckdb"))
     get_user_collections._initialize_collection_store(collections_connection)
+    get_user_collections._refresh_ranked_user_snapshot(
+        collections_connection, ratings_path
+    )
 
     assert (
         get_user_collections._populate_selected_users(
             collections_connection,
-            ratings_path,
             coverage_percent=None,
             max_users=None,
             additional_users=1,
@@ -93,7 +121,6 @@ def test_populate_selected_users_appends_additional_ranked_users(tmp_path: Path)
     assert (
         get_user_collections._populate_selected_users(
             collections_connection,
-            ratings_path,
             coverage_percent=None,
             max_users=None,
             additional_users=1,
@@ -122,11 +149,13 @@ def test_populate_selected_users_fills_max_users_target(tmp_path: Path):
 
     collections_connection = duckdb.connect(str(tmp_path / "collections.duckdb"))
     get_user_collections._initialize_collection_store(collections_connection)
+    get_user_collections._refresh_ranked_user_snapshot(
+        collections_connection, ratings_path
+    )
 
     assert (
         get_user_collections._populate_selected_users(
             collections_connection,
-            ratings_path,
             coverage_percent=None,
             max_users=1,
             existing_user_count=0,
@@ -136,7 +165,6 @@ def test_populate_selected_users_fills_max_users_target(tmp_path: Path):
     assert (
         get_user_collections._populate_selected_users(
             collections_connection,
-            ratings_path,
             coverage_percent=None,
             max_users=3,
             existing_user_count=1,
@@ -149,7 +177,9 @@ def test_populate_selected_users_fills_max_users_target(tmp_path: Path):
     collections_connection.close()
 
 
-def test_find_or_create_store_max_users_target_is_idempotent(tmp_path: Path):
+def test_find_or_create_store_rebuilds_changed_ranking_without_duplicates(
+    tmp_path: Path,
+):
     ratings_path = tmp_path / "ratings.duckdb"
     ratings_connection = duckdb.connect(str(ratings_path))
     ratings_connection.execute(
@@ -157,52 +187,245 @@ def test_find_or_create_store_max_users_target_is_idempotent(tmp_path: Path):
     )
     ratings_connection.executemany(
         "INSERT INTO boardgame_ratings VALUES (?, ?, ?)",
-        [(1, 8.0, "alice"), (2, 7.0, "bob"), (3, 6.0, "carol")],
+        [
+            (1, 8.0, "alice"),
+            (2, 8.0, "alice"),
+            (3, 8.0, "alice"),
+            (4, 7.0, "bob"),
+            (5, 7.0, "bob"),
+            (6, 6.0, "carol"),
+        ],
     )
     ratings_connection.close()
     collections_dir = tmp_path / "collections"
 
-    store_path, connection = get_user_collections._find_or_create_store(
+    store_path, connection = _find_store(
         collections_dir,
         ratings_path,
-        continue_from_last=False,
-        coverage_percent=None,
         max_users=1,
-        additional_users=None,
-        selection_mode="max_users",
-        selection_value=1,
+        continue_from_last=False,
+        refresh_cycle_id="initial",
     )
+    initial_fingerprint = get_user_collections._get_metadata(connection)[
+        "ratings_user_count_fingerprint"
+    ]
     connection.close()
 
-    resumed_path, connection = get_user_collections._find_or_create_store(
+    ratings_connection = duckdb.connect(str(ratings_path))
+    ratings_connection.execute("DELETE FROM boardgame_ratings")
+    ratings_connection.executemany(
+        "INSERT INTO boardgame_ratings VALUES (?, ?, ?)",
+        [
+            (1, 8.0, "alice"),
+            (2, 8.0, "alice"),
+            (3, 7.0, "bob"),
+            (4, 7.0, "bob"),
+            (5, 7.0, "bob"),
+            (6, 7.0, "bob"),
+            (7, 6.0, "carol"),
+            (8, 6.0, "carol"),
+            (9, 6.0, "carol"),
+        ],
+    )
+    ratings_connection.close()
+
+    resumed_path, connection = _find_store(
         collections_dir,
         ratings_path,
-        continue_from_last=True,
-        coverage_percent=None,
         max_users=3,
-        additional_users=None,
-        selection_mode="max_users",
-        selection_value=3,
+        refresh_cycle_id="changed-ratings",
     )
     assert resumed_path == store_path
+    assert (
+        get_user_collections._get_metadata(connection)["ratings_user_count_fingerprint"]
+        != initial_fingerprint
+    )
     assert connection.execute("SELECT COUNT(*) FROM collection_users").fetchone() == (
         3,
+    )
+    assert connection.execute(
+        "SELECT username, selection_rank FROM collection_users ORDER BY selection_rank"
+    ).fetchall() == [("bob", 1), ("carol", 2), ("alice", 3)]
+    unchanged_fingerprint = get_user_collections._get_metadata(connection)[
+        "ratings_user_count_fingerprint"
+    ]
+    connection.close()
+
+    _, connection = _find_store(
+        collections_dir,
+        ratings_path,
+        max_users=3,
+        refresh_cycle_id="unchanged-ratings",
+    )
+    assert connection.execute("SELECT COUNT(*) FROM collection_users").fetchone() == (
+        3,
+    )
+    assert (
+        get_user_collections._get_metadata(connection)["ratings_user_count_fingerprint"]
+        == unchanged_fingerprint
     )
     connection.close()
 
-    _, connection = get_user_collections._find_or_create_store(
+
+def test_refresh_only_requeues_changed_collections_and_terminal_users(
+    tmp_path: Path,
+):
+    ratings_path = tmp_path / "ratings.duckdb"
+    ratings_connection = duckdb.connect(str(ratings_path))
+    ratings_connection.execute(
+        "CREATE TABLE boardgame_ratings (game_id BIGINT, rating_round DOUBLE, username TEXT)"
+    )
+    initial_rows = [(index, 8.0, "at_cutoff") for index in range(10)] + [
+        (10 + index, 8.0, "over_cutoff") for index in range(10)
+    ]
+    initial_rows.extend([(20, 8.0, "too_large"), (21, 8.0, "invalid_user")])
+    ratings_connection.executemany(
+        "INSERT INTO boardgame_ratings VALUES (?, ?, ?)", initial_rows
+    )
+    ratings_connection.close()
+
+    collections_dir = tmp_path / "collections"
+    store_path, connection = _find_store(
         collections_dir,
         ratings_path,
-        continue_from_last=True,
-        coverage_percent=None,
-        max_users=3,
-        additional_users=None,
-        selection_mode="max_users",
-        selection_value=3,
+        max_users=4,
+        continue_from_last=False,
+        refresh_cycle_id="initial",
     )
-    assert connection.execute("SELECT COUNT(*) FROM collection_users").fetchone() == (
-        3,
+    connection.execute(
+        """
+        UPDATE collection_users
+        SET status = 'complete', attempts = 3, completed_at = '2026-12-01T00:00:00Z'
+        WHERE username IN ('at_cutoff', 'over_cutoff')
+        """
     )
+    connection.execute(
+        "UPDATE collection_users SET status = 'too_large', attempts = 3 WHERE username = 'too_large'"
+    )
+    connection.execute(
+        "UPDATE collection_users SET status = 'invalid_user', attempts = 3 WHERE username = 'invalid_user'"
+    )
+    connection.executemany(
+        """
+        INSERT INTO collection_refresh_baselines
+            (username, rating_count, last_fetched_at)
+        VALUES (?, 10, '2026-12-01T00:00:00Z')
+        """,
+        [("at_cutoff",), ("over_cutoff",)],
+    )
+    connection.executemany(
+        "INSERT INTO user_collection_items (username, game_id) VALUES (?, ?)",
+        [
+            ("at_cutoff", 100),
+            ("over_cutoff", 101),
+            ("too_large", 102),
+            ("invalid_user", 103),
+        ],
+    )
+    connection.close()
+
+    ratings_connection = duckdb.connect(str(ratings_path))
+    ratings_connection.execute(
+        "DELETE FROM boardgame_ratings WHERE username IN ('at_cutoff', 'over_cutoff')"
+    )
+    changed_rows = [(index, 8.0, "at_cutoff") for index in range(11)] + [
+        (11 + index, 8.0, "over_cutoff") for index in range(12)
+    ]
+    ratings_connection.executemany(
+        "INSERT INTO boardgame_ratings VALUES (?, ?, ?)", changed_rows
+    )
+    ratings_connection.close()
+
+    _, connection = _find_store(
+        collections_dir,
+        ratings_path,
+        max_users=4,
+        refresh_cycle_id="normal-run",
+    )
+    assert connection.execute(
+        "SELECT status, attempts FROM collection_users WHERE username = 'too_large'"
+    ).fetchone() == ("too_large", 3)
+    assert connection.execute(
+        "SELECT status, attempts FROM collection_users WHERE username = 'invalid_user'"
+    ).fetchone() == ("invalid_user", 3)
+    assert connection.execute(
+        "SELECT COUNT(*) FROM user_collection_items"
+    ).fetchone() == (4,)
+    connection.close()
+
+    resumed_path, connection = _find_store(
+        collections_dir,
+        ratings_path,
+        max_users=4,
+        refresh=True,
+        refresh_cycle_id="refresh-run",
+    )
+    assert resumed_path == store_path
+    statuses = dict(
+        connection.execute("SELECT username, status FROM collection_users").fetchall()
+    )
+    assert statuses == {
+        "at_cutoff": "complete",
+        "over_cutoff": "pending",
+        "too_large": "pending",
+        "invalid_user": "pending",
+    }
+    remaining_items = dict(
+        connection.execute(
+            """
+            SELECT username, COUNT(*)
+            FROM user_collection_items
+            GROUP BY username
+            """
+        ).fetchall()
+    )
+    assert remaining_items == {"at_cutoff": 1}
+    attempts = dict(
+        connection.execute("SELECT username, attempts FROM collection_users").fetchall()
+    )
+    assert attempts == {
+        "at_cutoff": 3,
+        "over_cutoff": 0,
+        "too_large": 0,
+        "invalid_user": 0,
+    }
+    connection.execute(
+        "UPDATE collection_users SET status = 'too_large', attempts = 1 WHERE username = 'too_large'"
+    )
+    connection.execute(
+        "UPDATE collection_users SET status = 'invalid_user', attempts = 1 WHERE username = 'invalid_user'"
+    )
+    connection.commit()
+    connection.close()
+
+    _, connection = _find_store(
+        collections_dir,
+        ratings_path,
+        max_users=4,
+        refresh=True,
+        refresh_cycle_id="refresh-run",
+    )
+    assert connection.execute(
+        "SELECT status, attempts FROM collection_users WHERE username = 'too_large'"
+    ).fetchone() == ("too_large", 1)
+    assert connection.execute(
+        "SELECT status, attempts FROM collection_users WHERE username = 'invalid_user'"
+    ).fetchone() == ("invalid_user", 1)
+    connection.close()
+
+    _, connection = _find_store(
+        collections_dir,
+        ratings_path,
+        max_users=4,
+        refresh=True,
+        refresh_cycle_id="next-refresh-run",
+    )
+    assert connection.execute(
+        "SELECT status, attempts FROM collection_users WHERE username = 'too_large'"
+    ).fetchone() == ("pending", 0)
+    assert connection.execute(
+        "SELECT status, attempts FROM collection_users WHERE username = 'invalid_user'"
+    ).fetchone() == ("pending", 0)
     connection.close()
 
 
