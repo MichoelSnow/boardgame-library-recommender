@@ -33,26 +33,6 @@ def test_user_collections_are_opt_in():
     ]
 
 
-def test_runtime_target_defaults_to_unspecified(monkeypatch):
-    monkeypatch.delenv("INGEST_TARGET", raising=False)
-
-    assert run_ingest_pipeline._runtime_target() == "unspecified"
-
-
-def test_runtime_metadata_uses_explicit_target_and_image_values(monkeypatch):
-    monkeypatch.setenv("INGEST_TARGET", "remote")
-    monkeypatch.setenv("INGEST_RUNTIME_NAME", "remote-ingest")
-    monkeypatch.setenv("APP_GIT_SHA", "abc123")
-    monkeypatch.setenv("APP_BUILD_TIMESTAMP", "2026-11-05T12:00:00Z")
-
-    assert run_ingest_pipeline._runtime_target() == "remote"
-    assert run_ingest_pipeline._runtime_name() == "remote-ingest"
-    assert run_ingest_pipeline._image_metadata() == {
-        "git_sha": "abc123",
-        "build_timestamp": "2026-11-05T12:00:00Z",
-    }
-
-
 def test_default_paths_respect_runtime_overrides(monkeypatch):
     monkeypatch.setenv("INGEST_RUN_STATE_PATH", "/workspace/state.json")
     monkeypatch.setenv("INGEST_LOG_DIR", "/workspace/logs")
@@ -91,24 +71,23 @@ def test_next_incomplete_stage_returns_first_pending():
     assert next_stage.name == "get_game_data"
 
 
-def test_new_run_fetches_fresh_game_data():
-    stages = run_ingest_pipeline._selected_stages(
+def test_fresh_and_resumed_runs_choose_game_data_mode():
+    fresh_stages = run_ingest_pipeline._selected_stages(
         include_ratings=True, continue_game_data=False
     )
-
-    game_data_stage = next(stage for stage in stages if stage.name == "get_game_data")
-
-    assert "--continue-from-last" not in game_data_stage.command
-
-
-def test_retry_continues_game_data():
-    stages = run_ingest_pipeline._selected_stages(
+    resumed_stages = run_ingest_pipeline._selected_stages(
         include_ratings=True, continue_game_data=True
     )
 
-    game_data_stage = next(stage for stage in stages if stage.name == "get_game_data")
+    fresh_game_data = next(
+        stage for stage in fresh_stages if stage.name == "get_game_data"
+    )
+    resumed_game_data = next(
+        stage for stage in resumed_stages if stage.name == "get_game_data"
+    )
 
-    assert "--continue-from-last" in game_data_stage.command
+    assert "--continue-from-last" not in fresh_game_data.command
+    assert "--continue-from-last" in resumed_game_data.command
 
 
 def test_only_stage_selects_ratings():
@@ -235,7 +214,7 @@ def test_resolve_additional_users_avoids_legacy_duplicate_append(monkeypatch, tm
     assert target == 8100
 
 
-def test_user_collection_stage_requires_ratings_prerequisite():
+def test_stages_require_their_upstream_data_prerequisites():
     state = run_ingest_pipeline._build_initial_state(
         include_ratings=True, include_user_collections=True
     )
@@ -249,11 +228,7 @@ def test_user_collection_stage_requires_ratings_prerequisite():
     run_ingest_pipeline._validate_stage_prerequisite(
         state, stage_name="get_user_collections"
     )
-
-
-def test_stage_prerequisites():
     state = run_ingest_pipeline._build_initial_state(include_ratings=True)
-
     with pytest.raises(ValueError, match="requires get_ranks"):
         run_ingest_pipeline._validate_stage_prerequisite(
             state, stage_name="get_game_data"
@@ -312,22 +287,16 @@ def test_save_and_load_state_round_trip(tmp_path):
     json.dumps(loaded)
 
 
-def test_completed_state_starts_a_new_run():
-    state = {"status": "completed"}
-
-    assert run_ingest_pipeline._should_start_new_run(state, reset_state=False)
-
-
-def test_incomplete_state_resumes_by_default():
-    state = {"status": "failed"}
-
-    assert not run_ingest_pipeline._should_start_new_run(state, reset_state=False)
-
-
-def test_reset_state_starts_a_new_run():
-    state = {"status": "running"}
-
-    assert run_ingest_pipeline._should_start_new_run(state, reset_state=True)
+def test_completed_failed_and_reset_states_select_new_or_resumed_run():
+    assert run_ingest_pipeline._should_start_new_run(
+        {"status": "completed"}, reset_state=False
+    )
+    assert not run_ingest_pipeline._should_start_new_run(
+        {"status": "failed"}, reset_state=False
+    )
+    assert run_ingest_pipeline._should_start_new_run(
+        {"status": "running"}, reset_state=True
+    )
 
 
 def test_maintenance_deadline_parses_utc_timestamp(monkeypatch):

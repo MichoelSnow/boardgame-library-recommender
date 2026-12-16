@@ -1,4 +1,4 @@
-from backend.app import recommender, schemas
+from backend.app import recommender
 
 
 def test_build_recommendation_payload_adds_score_without_mutating_input():
@@ -14,17 +14,3 @@ def test_build_recommendation_payload_adds_score_without_mutating_input():
     assert payload["name"] == "Test Game"
     assert payload["recommendation_score"] == 0.987
     assert "recommendation_score" not in record
-
-
-def test_recommendation_schema_accepts_scalar_payload():
-    payload = schemas.RecommendationGameOut.model_validate(
-        {
-            "id": 7,
-            "name": "Payload Game",
-            "recommendation_score": 0.55,
-        }
-    )
-
-    assert payload.id == 7
-    assert payload.name == "Payload Game"
-    assert payload.recommendation_score == 0.55

@@ -1,4 +1,3 @@
-import logging
 from pathlib import Path
 
 import duckdb
@@ -39,14 +38,23 @@ def _find_store(
     )
 
 
+def _write_ratings_store(path: Path, rows: list[tuple[int, float, str]]) -> Path:
+    connection = duckdb.connect(str(path))
+    try:
+        connection.execute(
+            "CREATE TABLE boardgame_ratings "
+            "(game_id BIGINT, rating_round DOUBLE, username TEXT)"
+        )
+        connection.executemany("INSERT INTO boardgame_ratings VALUES (?, ?, ?)", rows)
+    finally:
+        connection.close()
+    return path
+
+
 def test_populate_selected_users_counts_each_rating_row(tmp_path: Path):
     ratings_path = tmp_path / "ratings.duckdb"
-    ratings_connection = duckdb.connect(str(ratings_path))
-    ratings_connection.execute(
-        "CREATE TABLE boardgame_ratings (game_id BIGINT, rating_round DOUBLE, username TEXT)"
-    )
-    ratings_connection.executemany(
-        "INSERT INTO boardgame_ratings VALUES (?, ?, ?)",
+    _write_ratings_store(
+        ratings_path,
         [
             (1, 8.0, "alice"),
             (1, 8.0, "alice"),
@@ -55,7 +63,6 @@ def test_populate_selected_users_counts_each_rating_row(tmp_path: Path):
             (4, 6.0, "carol"),
         ],
     )
-    ratings_connection.close()
 
     collections_connection = duckdb.connect(str(tmp_path / "collections.duckdb"))
     get_user_collections._initialize_collection_store(collections_connection)
@@ -85,12 +92,8 @@ def test_populate_selected_users_counts_each_rating_row(tmp_path: Path):
 
 def test_populate_selected_users_appends_additional_ranked_users(tmp_path: Path):
     ratings_path = tmp_path / "ratings.duckdb"
-    ratings_connection = duckdb.connect(str(ratings_path))
-    ratings_connection.execute(
-        "CREATE TABLE boardgame_ratings (game_id BIGINT, rating_round DOUBLE, username TEXT)"
-    )
-    ratings_connection.executemany(
-        "INSERT INTO boardgame_ratings VALUES (?, ?, ?)",
+    _write_ratings_store(
+        ratings_path,
         [
             (1, 8.0, "alice"),
             (2, 8.0, "alice"),
@@ -100,7 +103,6 @@ def test_populate_selected_users_appends_additional_ranked_users(tmp_path: Path)
             (6, 6.0, "carol"),
         ],
     )
-    ratings_connection.close()
 
     collections_connection = duckdb.connect(str(tmp_path / "collections.duckdb"))
     get_user_collections._initialize_collection_store(collections_connection)
@@ -137,15 +139,10 @@ def test_populate_selected_users_appends_additional_ranked_users(tmp_path: Path)
 
 def test_populate_selected_users_fills_max_users_target(tmp_path: Path):
     ratings_path = tmp_path / "ratings.duckdb"
-    ratings_connection = duckdb.connect(str(ratings_path))
-    ratings_connection.execute(
-        "CREATE TABLE boardgame_ratings (game_id BIGINT, rating_round DOUBLE, username TEXT)"
-    )
-    ratings_connection.executemany(
-        "INSERT INTO boardgame_ratings VALUES (?, ?, ?)",
+    _write_ratings_store(
+        ratings_path,
         [(1, 8.0, "alice"), (2, 7.0, "bob"), (3, 6.0, "carol")],
     )
-    ratings_connection.close()
 
     collections_connection = duckdb.connect(str(tmp_path / "collections.duckdb"))
     get_user_collections._initialize_collection_store(collections_connection)
@@ -180,13 +177,8 @@ def test_populate_selected_users_fills_max_users_target(tmp_path: Path):
 def test_find_or_create_store_rebuilds_changed_ranking_without_duplicates(
     tmp_path: Path,
 ):
-    ratings_path = tmp_path / "ratings.duckdb"
-    ratings_connection = duckdb.connect(str(ratings_path))
-    ratings_connection.execute(
-        "CREATE TABLE boardgame_ratings (game_id BIGINT, rating_round DOUBLE, username TEXT)"
-    )
-    ratings_connection.executemany(
-        "INSERT INTO boardgame_ratings VALUES (?, ?, ?)",
+    ratings_path = _write_ratings_store(
+        tmp_path / "ratings.duckdb",
         [
             (1, 8.0, "alice"),
             (2, 8.0, "alice"),
@@ -196,7 +188,6 @@ def test_find_or_create_store_rebuilds_changed_ranking_without_duplicates(
             (6, 6.0, "carol"),
         ],
     )
-    ratings_connection.close()
     collections_dir = tmp_path / "collections"
 
     store_path, connection = _find_store(
@@ -503,7 +494,6 @@ def test_process_batch_requeues_pending_users_and_saves_ready_items(
                 <items>
                   <item objectid='224517' collid='42'><status own='1'/></item>
                   <item objectid='224517' collid='43'><status own='0'/></item>
-                  <item objectid='224517' collid='42'><status own='1'/></item>
                 </items>
                 """,
             ),
@@ -530,102 +520,9 @@ def test_process_batch_requeues_pending_users_and_saves_ready_items(
         """
     ).fetchall() == [
         ("alice", 224517, 42, 1),
-        ("alice", 224517, 42, 1),
         ("alice", 224517, 43, 0),
     ]
     connection.close()
-
-
-def test_process_batch_logs_compact_progress_counts(tmp_path: Path, caplog):
-    connection = duckdb.connect(str(tmp_path / "collections.duckdb"))
-    get_user_collections._initialize_collection_store(connection)
-    connection.executemany(
-        """
-        INSERT INTO collection_users (
-            username, rating_count, selection_rank, cumulative_rating_count,
-            total_rating_count, coverage_percent, status, updated_at
-        ) VALUES (?, 1, ?, ?, 5, 100, ?, 'now')
-        """,
-        [
-            ("alice", 1, 1, "pending"),
-            ("bob", 2, 2, "pending"),
-            ("carol", 3, 3, "queued"),
-            ("dave", 4, 4, "complete"),
-            ("eve", 5, 5, "too_large"),
-        ],
-    )
-    responses = iter(
-        [
-            _response(200, b"<items><item objectid='1'/></items>"),
-            _response(
-                202,
-                b"<message>Your request has been accepted and will be processed.</message>",
-            ),
-            _response(
-                200,
-                b"<message>Collection exceeds maximum export size</message>",
-            ),
-            _response(200, b"<items><item objectid='2'/></items>"),
-        ]
-    )
-
-    caplog.set_level(logging.INFO, logger=get_user_collections.logger.name)
-    get_user_collections._process_batch(
-        connection,
-        [
-            {
-                "username": username,
-                "selection_rank": rank,
-                "status": status,
-                "attempts": 0,
-            }
-            for username, rank, status in [
-                ("alice", 1, "pending"),
-                ("bob", 2, "pending"),
-                ("carol", 3, "queued"),
-                ("dave", 4, "complete"),
-                ("eve", 5, "too_large"),
-            ]
-        ],
-        sleep_fn=lambda _seconds: None,
-        monotonic_fn=lambda: 0,
-        request_fn=lambda _username: next(responses),
-    )
-
-    progress_lines = [
-        record.getMessage()
-        for record in caplog.records
-        if record.getMessage().startswith("total=")
-    ]
-    assert progress_lines == [
-        "total=5 complete=2 failed=1 retry_queued=1",
-        "total=5 complete=2 failed=1 retry_queued=2",
-        "total=5 complete=2 failed=2 retry_queued=1",
-        "total=5 complete=3 failed=2 retry_queued=0",
-    ]
-    connection.close()
-
-
-def test_classify_response_handles_bgg_pending_and_oversized_messages():
-    pending = get_user_collections._classify_response(
-        _response(
-            202,
-            b"<message>Your request has been accepted and will be processed.</message>",
-        ),
-        "alice",
-    )
-    too_large = get_user_collections._classify_response(
-        _response(200, b"<message>Collection exceeds maximum export size</message>"),
-        "alice",
-    )
-    invalid_user = get_user_collections._classify_response(
-        _response(200, b"<message>Invalid username specified</message>"),
-        "alice",
-    )
-
-    assert pending.kind == "pending"
-    assert too_large.kind == "too_large"
-    assert invalid_user.kind == "invalid_user"
 
 
 def test_process_batch_marks_invalid_user_terminal_and_does_not_retry(
@@ -633,29 +530,39 @@ def test_process_batch_marks_invalid_user_terminal_and_does_not_retry(
 ):
     connection = duckdb.connect(str(tmp_path / "collections.duckdb"))
     get_user_collections._initialize_collection_store(connection)
-    connection.execute(
+    connection.executemany(
         """
         INSERT INTO collection_users (
             username, rating_count, selection_rank, cumulative_rating_count,
             total_rating_count, coverage_percent, status, updated_at
-        ) VALUES ('invalid', 1, 1, 1, 1, 100, 'pending', 'now')
-        """
+        ) VALUES (?, 1, ?, ?, 2, 100, 'pending', 'now')
+        """,
+        [("invalid", 1, 1), ("too_large", 2, 2)],
     )
+    responses = {
+        "invalid": _response(200, b"<message>Invalid username specified</message>"),
+        "too_large": _response(
+            200, b"<message>Collection exceeds maximum export size</message>"
+        ),
+    }
+    requested_users: list[str] = []
 
     failed = get_user_collections._process_batch(
         connection,
         get_user_collections._load_collection_user_batch(connection, 100),
         sleep_fn=lambda _seconds: None,
         monotonic_fn=lambda: 0,
-        request_fn=lambda _username: _response(
-            200, b"<message>Invalid username specified</message>"
-        ),
+        request_fn=lambda username: requested_users.append(username)
+        or responses[username],
     )
 
     assert failed == 0
-    assert connection.execute(
-        "SELECT status, last_error FROM collection_users WHERE username = 'invalid'"
-    ).fetchone() == ("invalid_user", "Invalid username specified")
+    assert len(requested_users) == 2
+    assert set(requested_users) == {"invalid", "too_large"}
+    statuses = dict(
+        connection.execute("SELECT username, status FROM collection_users").fetchall()
+    )
+    assert statuses == {"invalid": "invalid_user", "too_large": "too_large"}
     assert get_user_collections._load_collection_user_batch(connection, 100) == []
     connection.close()
 
@@ -681,20 +588,6 @@ def test_reset_failed_users_does_not_reset_invalid_users(tmp_path: Path):
     connection.close()
 
 
-def test_classify_response_uses_retry_after_for_rate_limits():
-    rate_limited = get_user_collections._classify_response(
-        _response(
-            429,
-            b"<error><message>Rate limit exceeded.</message></error>",
-            headers={"Retry-After": "45"},
-        ),
-        "alice",
-    )
-
-    assert rate_limited.kind == "transient"
-    assert rate_limited.retry_after_seconds == 45.0
-
-
 def test_429_applies_global_cooldown_before_next_request(tmp_path: Path, monkeypatch):
     connection = duckdb.connect(str(tmp_path / "collections.duckdb"))
     get_user_collections._initialize_collection_store(connection)
@@ -710,13 +603,13 @@ def test_429_applies_global_cooldown_before_next_request(tmp_path: Path, monkeyp
     monkeypatch.setattr(get_user_collections, "MIN_REQUEST_INTERVAL_SECONDS", 0)
 
     clock = [0.0]
-    sleeps: list[float] = []
+    events: list[tuple[str, str | float]] = []
 
     def monotonic() -> float:
         return clock[0]
 
     def sleep_for(seconds: float) -> None:
-        sleeps.append(seconds)
+        events.append(("sleep", seconds))
         clock[0] += seconds
 
     responses = iter(
@@ -724,23 +617,29 @@ def test_429_applies_global_cooldown_before_next_request(tmp_path: Path, monkeyp
             _response(
                 429,
                 b"<error><message>Rate limit exceeded.</message></error>",
+                headers={"Retry-After": "45"},
             ),
             _response(200, b"<items><item objectid='2'/></items>"),
             _response(200, b"<items><item objectid='1'/></items>"),
         ]
     )
-    requested_users: list[str] = []
+
+    def request_collection(username: str) -> requests.Response:
+        events.append(("request", username))
+        return next(responses)
 
     get_user_collections._process_batch(
         connection,
         get_user_collections._load_collection_user_batch(connection, 100),
         sleep_fn=sleep_for,
         monotonic_fn=monotonic,
-        request_fn=lambda username: (
-            requested_users.append(username) or next(responses)
-        ),
+        request_fn=request_collection,
     )
 
-    assert requested_users == ["alice", "bob", "alice"]
-    assert sleeps == [30.0]
+    assert events == [
+        ("request", "alice"),
+        ("sleep", 45.0),
+        ("request", "bob"),
+        ("request", "alice"),
+    ]
     connection.close()

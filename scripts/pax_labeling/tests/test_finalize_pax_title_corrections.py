@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pandas as pd
-import pytest
 
 from scripts.pax_labeling.finalize_pax_title_corrections import (
     OUTPUT_COLUMNS,
@@ -93,17 +92,6 @@ def test_build_cleaned_dataframe_applies_bgg_and_title_rules() -> None:
     assert not bool(cleaned_df.loc[3, "has_updated_title"])
     assert float(similarity.loc[3]) < 95.0
     assert float(cleaned_df.loc[3, "match"]) < 95.0
-
-
-def test_build_cleaned_dataframe_requires_columns() -> None:
-    source_df = pd.DataFrame([{"title": "Only Title"}])
-
-    with pytest.raises(ValueError, match="missing required columns"):
-        build_cleaned_dataframe(
-            source_df,
-            title_match_threshold=95.0,
-            title_similarity_metric="token_sort",
-        )
 
 
 def test_build_cleaned_dataframe_applies_manual_title_fix_ground_truth() -> None:

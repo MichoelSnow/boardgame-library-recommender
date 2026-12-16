@@ -61,51 +61,6 @@ def test_build_content_feature_matrix_builds_nonempty_matrix(tmp_path: Path) -> 
         ),
     )
     _write_pipe_csv(
-        processed_dir / f"processed_games_boardgamecategory_{ts}.csv",
-        pd.DataFrame(
-            [
-                {"game_id": 1, "boardgamecategory_id": 100},
-                {"game_id": 2, "boardgamecategory_id": 200},
-            ]
-        ),
-    )
-    _write_pipe_csv(
-        processed_dir / f"processed_games_boardgamefamily_{ts}.csv",
-        pd.DataFrame(
-            [
-                {"game_id": 1, "boardgamefamily_id": 1000},
-                {"game_id": 2, "boardgamefamily_id": 2000},
-            ]
-        ),
-    )
-    _write_pipe_csv(
-        processed_dir / f"processed_games_boardgamedesigner_{ts}.csv",
-        pd.DataFrame(
-            [
-                {"game_id": 1, "boardgamedesigner_id": 11},
-                {"game_id": 2, "boardgamedesigner_id": 22},
-            ]
-        ),
-    )
-    _write_pipe_csv(
-        processed_dir / f"processed_games_boardgameartist_{ts}.csv",
-        pd.DataFrame(
-            [
-                {"game_id": 1, "boardgameartist_id": 111},
-                {"game_id": 2, "boardgameartist_id": 222},
-            ]
-        ),
-    )
-    _write_pipe_csv(
-        processed_dir / f"processed_games_boardgamepublisher_{ts}.csv",
-        pd.DataFrame(
-            [
-                {"game_id": 1, "boardgamepublisher_id": 1111},
-                {"game_id": 2, "boardgamepublisher_id": 2222},
-            ]
-        ),
-    )
-    _write_pipe_csv(
         processed_dir / f"processed_games_suggested_num_players_{ts}.csv",
         pd.DataFrame(
             [
@@ -138,8 +93,16 @@ def test_build_content_feature_matrix_builds_nonempty_matrix(tmp_path: Path) -> 
     assert matrix.nnz > 0
     assert row_to_game == {0: 1, 1: 2}
     assert game_to_row == {1: 0, 2: 1}
-    assert any(name.startswith("mechanics:") for name in col_to_feature.values())
-    assert any(name.startswith("playtime:") for name in col_to_feature.values())
+    features = set(col_to_feature.values())
+    assert {
+        "mechanics:10",
+        "mechanics:20",
+        "playtime:<60",
+        "suggested:best:2",
+    } <= features
+    feature_columns = {name: index for index, name in col_to_feature.items()}
+    assert matrix[0, feature_columns["mechanics:10"]] > 0
+    assert matrix[1, feature_columns["mechanics:20"]] > 0
 
 
 def test_load_csv_handles_escaped_pipe_delimiter(tmp_path: Path) -> None:

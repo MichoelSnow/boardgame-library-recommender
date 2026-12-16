@@ -63,6 +63,10 @@ def test_save_ranks_dataframe_writes_expected_pipe_file(
     output_file = get_ranks._save_ranks_dataframe(df, queried_at_utc)
     assert output_file.name == "boardgame_ranks_20260313.csv"
     assert output_file.exists()
+    saved = pd.read_csv(output_file, sep="|", escapechar="\\")
+    assert saved.to_dict(orient="records") == [
+        {"id": 1, "name": 'Test "Name"', "queried_at_utc": queried_at_utc}
+    ]
 
 
 def test_get_boardgame_ranks_requires_direct_url() -> None:

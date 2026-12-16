@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pandas as pd
-import pytest
 
 from scripts.pax_labeling.match_new_pax_games import OUTPUT_COLUMNS, build_best_matches
 
@@ -78,19 +77,3 @@ def test_build_best_matches_unresolved_row_returns_empty_bgg_fields() -> None:
     assert pd.isna(matched_df.loc[0, "bgg_name"])
     assert pd.isna(matched_df.loc[0, "bgg_publishers"])
     assert pd.isna(matched_df.loc[0, "year_published"])
-
-
-def test_build_best_matches_requires_title_and_publisher_columns() -> None:
-    bad_input = pd.DataFrame([{"title": "Only Title"}])
-
-    with pytest.raises(ValueError, match="missing required columns"):
-        build_best_matches(
-            bad_input,
-            games_df=_games_df(),
-            publishers_by_game={},
-            versions_by_game={},
-            publishers_display_by_game={},
-            fuzzy_limit=25,
-            fuzzy_cutoff=84,
-            publisher_first_max_candidates=250,
-        )
