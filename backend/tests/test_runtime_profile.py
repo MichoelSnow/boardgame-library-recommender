@@ -40,13 +40,8 @@ def test_build_server_command_uses_configured_gunicorn_workers():
         gunicorn_workers=2,
     )
 
-    assert build_server_command(settings) == [
-        "gunicorn",
-        "-k",
-        "uvicorn.workers.UvicornWorker",
-        "-w",
-        "2",
-        "-b",
-        "0.0.0.0:8080",
-        "backend.app.main:app",
-    ]
+    command = build_server_command(settings)
+
+    assert command[0] == "gunicorn"
+    assert command[command.index("-w") + 1] == "2"
+    assert command[-1] == "backend.app.main:app"

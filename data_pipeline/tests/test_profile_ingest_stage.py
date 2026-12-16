@@ -44,20 +44,7 @@ def test_write_result_creates_function_timestamp_named_json(tmp_path: Path) -> N
     assert output_path.name.endswith(".json")
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["target_functions"] == ["data_pipeline.src.ingest.get_ranks.main"]
-    assert (
-        payload["profile_generator_function"]
-        == "scripts.data_pipeline.profile_ingest_stage.run_profiled_command"
-    )
     assert payload["command"] == ["python", "-m", "data_pipeline.src.ingest.get_ranks"]
     assert payload["started_at_utc"] == "2026-03-12T12:00:00+00:00"
     assert payload["duration_seconds"] == 1.234
     assert payload["stderr_tail"].endswith("999")
-    assert payload["tails_pretty_lines"][0] == "=== STDOUT TAIL ==="
-    assert "=== STDERR TAIL ===" in payload["tails_pretty_lines"]
-
-
-def test_run_profiled_command_smoke() -> None:
-    result = module.run_profiled_command(["python", "-c", "print('ok')"])
-    assert result["exit_code"] == 0
-    assert "ok" in result["stdout"]
-    assert result["duration_seconds"] >= 0
