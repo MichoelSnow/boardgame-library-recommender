@@ -126,17 +126,25 @@ def test_user_collection_stage_command_includes_selection_arguments():
         user_collection_batch_size=25,
         user_collection_coverage_percent=None,
         user_collection_max_users=200,
+        user_collection_refresh=True,
+        user_collection_refresh_threshold_percent=12.5,
+        user_collection_refresh_cycle_id="refresh-test",
     )
 
     collection_stage = next(
         stage for stage in stages if stage.name == "get_user_collections"
     )
 
-    assert collection_stage.command[-4:] == [
+    assert collection_stage.command[-9:] == [
         "--batch-size",
         "25",
         "--max-users",
         "200",
+        "--refresh",
+        "--refresh-threshold-percent",
+        "12.5",
+        "--refresh-cycle-id",
+        "refresh-test",
     ]
 
 
@@ -165,7 +173,7 @@ def test_resolve_additional_users_to_stable_max_users_target(monkeypatch, tmp_pa
     monkeypatch.setattr(
         run_ingest_pipeline,
         "_current_collection_user_count",
-        lambda _collections_dir, _ratings_db_path: 100,
+        lambda _collections_dir: 100,
     )
     state = {
         "stages": {"get_user_collections": {"attempts": 0}},

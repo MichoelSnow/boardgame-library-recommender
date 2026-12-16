@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import smtplib
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import EmailMessage
@@ -137,31 +139,14 @@ def _latest_artifact(directory: Path, pattern: str) -> Path | None:
     return max(files, key=lambda path: path.stat().st_mtime)
 
 
-def _current_collection_user_count(
-    collections_dir: Path, ratings_db_path: Path | None = None
-) -> int:
+def _current_collection_user_count(collections_dir: Path) -> int:
     collection_store = _latest_artifact(collections_dir, "user_collections_*.duckdb")
     if collection_store is None:
         return 0
 
     connection = duckdb.connect(str(collection_store), read_only=True)
     try:
-        if ratings_db_path is not None:
-            source_row = connection.execute(
-                """
-                SELECT value
-                FROM collection_metadata
-                WHERE key = 'source_ratings_db'
-                """
-            ).fetchone()
-            if (
-                source_row is None
-                or Path(str(source_row[0])).resolve() != ratings_db_path.resolve()
-            ):
-                return 0
-        row = connection.execute(
-            "SELECT COALESCE(MAX(selection_rank), 0) FROM collection_users"
-        ).fetchone()
+        row = connection.execute("SELECT COUNT(*) FROM collection_users").fetchone()
         return int(row[0] or 0)
     except duckdb.CatalogException:
         return 0
@@ -182,10 +167,8 @@ def _resolve_user_collection_max_users(
     if not start_new_run and only_stage is None and persisted_target is not None:
         return int(persisted_target)
 
-    ratings_dir = project_root / "data" / "ingest" / "ratings"
     collections_dir = project_root / "data" / "ingest" / "collections"
-    ratings_db = _latest_artifact(ratings_dir, "boardgame_ratings_*.duckdb")
-    current_count = _current_collection_user_count(collections_dir, ratings_db)
+    current_count = _current_collection_user_count(collections_dir)
 
     # Older run-state files did not persist the resolved target. If such a run
     # has already attempted the collection stage, the existing queue is the
@@ -263,6 +246,9 @@ def _selected_stages(
     user_collection_coverage_percent: float | None = 90.0,
     user_collection_max_users: int | None = None,
     user_collection_additional_users: int | None = None,
+    user_collection_refresh: bool = False,
+    user_collection_refresh_threshold_percent: float = 10.0,
+    user_collection_refresh_cycle_id: str | None = None,
     continue_game_data: bool = True,
     only_stage: str | None = None,
 ) -> list[Stage]:
@@ -298,6 +284,13 @@ def _selected_stages(
             and user_collection_additional_users < 1
         ):
             raise ValueError("--user-collection-additional-users must be at least 1")
+        if (
+            not math.isfinite(user_collection_refresh_threshold_percent)
+            or user_collection_refresh_threshold_percent < 0
+        ):
+            raise ValueError(
+                "--user-collection-refresh-threshold-percent must be a finite non-negative number"
+            )
         selection_values = [
             user_collection_coverage_percent,
             user_collection_max_users,
@@ -328,6 +321,16 @@ def _selected_stages(
                 [
                     "--coverage-percent",
                     str(user_collection_coverage_percent),
+                ]
+            )
+        if user_collection_refresh:
+            collection_command.extend(
+                [
+                    "--refresh",
+                    "--refresh-threshold-percent",
+                    str(user_collection_refresh_threshold_percent),
+                    "--refresh-cycle-id",
+                    user_collection_refresh_cycle_id or uuid.uuid4().hex,
                 ]
             )
         stages = [
@@ -535,6 +538,17 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=100,
         help="Users processed in each collection batch (default: 100).",
+    )
+    parser.add_argument(
+        "--user-collection-refresh",
+        action="store_true",
+        help="Refresh changed user collections and retry terminal collection states.",
+    )
+    parser.add_argument(
+        "--user-collection-refresh-threshold-percent",
+        type=float,
+        default=10.0,
+        help="Rating-count change required to refresh a collection (default: 10).",
     )
     user_collection_selection = parser.add_mutually_exclusive_group()
     user_collection_selection.add_argument(
@@ -769,6 +783,11 @@ def main() -> int:
         ),
         user_collection_max_users=resolved_max_users,
         user_collection_additional_users=resolved_additional_users,
+        user_collection_refresh=args.user_collection_refresh,
+        user_collection_refresh_threshold_percent=(
+            args.user_collection_refresh_threshold_percent
+        ),
+        user_collection_refresh_cycle_id=uuid.uuid4().hex,
         continue_game_data=not start_new_run,
         only_stage=args.only_stage,
     )

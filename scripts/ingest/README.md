@@ -131,11 +131,28 @@ scripts/ingest/ingest.sh --target remote run user-collections \
   --user-collection-max-users 200000
 ```
 
+To opt into refreshing previously collected users, add
+`--user-collection-refresh`. The default cutoff is 10%; override it with
+`--user-collection-refresh-threshold-percent <percent>`:
+
+```bash
+scripts/ingest/ingest.sh --target remote run user-collections \
+  --user-collection-refresh \
+  --user-collection-refresh-threshold-percent 10
+```
+
 Use `--user-collection-coverage-percent <percent>` instead of
 `--user-collection-max-users` when selecting by rating-row coverage. Use
 `--user-collection-additional-users <count>` to extend the selection by that
 many next-ranked users. The orchestrator converts this to a stable absolute
 max-users target so automatic retries do not append the same users again.
+The collection store reuses its complete ranked-user snapshot when the
+canonical `(username, rating_count)` fingerprint is unchanged. When it
+changes, the ranking is rebuilt and only users without an existing collection
+record are added. Refresh mode deletes and requeues completed users whose
+rating counts changed by more than the cutoff; it also retries `too_large` and
+`invalid_user` states on each refresh run. Normal runs leave those terminal
+states alone.
 
 Individual stage commands update only their requested stage in
 `run_state.json`. A later `run resume` continues with the next incomplete

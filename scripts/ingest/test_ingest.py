@@ -1,4 +1,5 @@
 import subprocess
+import sys
 from argparse import Namespace
 from pathlib import Path
 
@@ -76,6 +77,25 @@ def test_remote_run_command_uses_target_and_remote_mount(monkeypatch):
 
 def test_user_collection_arguments_are_passed_to_orchestrator(monkeypatch):
     monkeypatch.delenv("INGEST_ENV_FILE", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "ingest.sh",
+            "--target",
+            "remote",
+            "run",
+            "user-collections",
+            "--user-collection-batch-size",
+            "250",
+            "--user-collection-max-users",
+            "200000",
+            "--user-collection-refresh",
+            "--user-collection-refresh-threshold-percent",
+            "12.5",
+        ],
+    )
+    args = ingest.parse_args()
     profile = ingest.build_profile(
         Namespace(
             target="remote",
@@ -93,15 +113,10 @@ def test_user_collection_arguments_are_passed_to_orchestrator(monkeypatch):
         profile,
         "user-collections",
         "run-123",
-        user_collection_arguments=[
-            "--user-collection-batch-size",
-            "250",
-            "--user-collection-max-users",
-            "200000",
-        ],
+        user_collection_arguments=ingest._user_collection_arguments(args),
     )
 
-    assert command[-7:] == [
+    assert command[-10:] == [
         "--include-user-collections",
         "--only-stage",
         "get_user_collections",
@@ -109,6 +124,9 @@ def test_user_collection_arguments_are_passed_to_orchestrator(monkeypatch):
         "250",
         "--user-collection-max-users",
         "200000",
+        "--user-collection-refresh",
+        "--user-collection-refresh-threshold-percent",
+        "12.5",
     ]
 
 

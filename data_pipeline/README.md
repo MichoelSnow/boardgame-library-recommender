@@ -151,6 +151,15 @@ scripts/ingest/ingest.sh --target remote run user-collections \
   --user-collection-coverage-percent 90
 ```
 
+To refresh existing collections whose users' rating counts changed enough, opt
+in with `--user-collection-refresh` and set the cutoff when needed:
+
+```bash
+scripts/ingest/ingest.sh --target remote run user-collections \
+  --user-collection-refresh \
+  --user-collection-refresh-threshold-percent 10
+```
+
 The default selects users in descending rating-row count until at least 90% of
 all rating rows are covered, and processes 100 users per batch. Use the stage
 module directly when a different cutoff is needed:
@@ -169,14 +178,33 @@ orchestrator resolves the operator option to an absolute `--max-users` target
 and persists that target so automatic retries are idempotent; the stage-module
 option remains an intentional append operation.
 
+The collection store persists the complete ordered user ranking and a SHA-256
+fingerprint of its canonical `(username, rating_count)` input. If the
+fingerprint is unchanged, the saved ranking is reused. If it changes, the
+ranking is rebuilt, existing users' ranks and current rating counts are
+reconciled, and the selected ranking is compared by username with the saved
+collection queue. Only missing users are added; rank changes alone do not
+redownload collections.
+Collection runs reuse the latest collection store by default. Use the direct
+stage option `--start-new` only when a separate collection artifact is
+intentional.
+
+Collection refresh is opt-in. In refresh mode, a completed user's collection
+is deleted and requeued when their absolute rating-count change from the last
+successful collection fetch is greater than the configured percentage
+(default 10%). `too_large` and `invalid_user` users are also requeued on each
+refresh run. Normal runs leave those terminal states alone. The direct stage
+module options are `--refresh` and `--refresh-threshold-percent`.
+
 The collection endpoint is asynchronous. Processing responses remain queued in
 the collection DuckDB and are retried with bounded backoff. A collection that
-exceeds BGG's export limit is recorded as `too_large` and is not retried
-indefinitely. HTTP 429 responses trigger a global request cooldown using
+exceeds BGG's export limit is recorded as `too_large` and is not retried during
+normal runs. HTTP 429 responses trigger a global request cooldown using
 `Retry-After` when available, or bounded exponential backoff otherwise; no
 other collection request is sent during that cooldown.
 If BGG reports `Invalid username specified`, the user is recorded as an
-`invalid_user` terminal failure, skipped, and not retried.
+`invalid_user` terminal failure and skipped during normal runs. Both terminal
+states are retried when collection refresh mode is enabled.
 
 ### 1.B: Collect on a remote Docker host (SSH)
 
