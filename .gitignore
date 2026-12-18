@@ -23,6 +23,7 @@ backend/database/*.npz
 backend/database/*.json
 backend/database/images/*.jpg
 backend/database/images/*.png
+backend/database/similar_games*
 
 # Logs
 logs/*.log

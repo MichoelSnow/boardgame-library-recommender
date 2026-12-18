@@ -249,6 +249,13 @@ def test_only_stage_updates_only_requested_stage(tmp_path, monkeypatch):
         "_run_stage",
         lambda stage: 0,
     )
+    # This test checks stage-state updates; its mocked stage does not create
+    # an artifact for the production publisher to finalize.
+    monkeypatch.setattr(
+        run_ingest_pipeline,
+        "_publish_stage_artifact",
+        lambda *_args, **_kwargs: None,
+    )
     monkeypatch.setattr(run_ingest_pipeline, "_notify", lambda *args, **kwargs: None)
     monkeypatch.setenv("INGEST_MAINTENANCE_MODE", "false")
     monkeypatch.setattr(

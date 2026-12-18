@@ -115,6 +115,20 @@ Use `run ranks`, `run game-data`, `run ratings`, `run user-collections`, or
 `run resume` when only one stage or an incomplete run should be executed.
 Inspect progress with `status` and `logs`.
 
+For a faster fresh run that refreshes rankings but continues game data from
+the latest existing game-data DuckDB, add `--continue-from-last`:
+
+```bash
+scripts/ingest/ingest.sh --target remote run fresh --continue-from-last
+```
+
+This keeps the fresh run state and run ID, fetches new rankings, and passes
+`--continue-from-last` to game-data collection. Existing game rows are retained;
+the collection stage processes ranked games that are not already in the store.
+Ratings already continues from its existing DuckDB by default. The option is
+also accepted by `run game-data` and `run resume` to request the same game-data
+behavior explicitly.
+
 #### Reference: Inputs and outputs
 
 Token requirements:
@@ -128,6 +142,17 @@ Outputs:
 - Game data: `data/ingest/game_data/boardgame_data_*.duckdb`
 - Ratings: `data/ingest/ratings/boardgame_ratings_*.duckdb`
 - User collections: `data/ingest/collections/user_collections_*.duckdb`
+
+Each new full collection run receives a numeric `run_id` equal to the current
+UTC Unix timestamp in whole seconds, stored in `ingest/run_state.json`. The
+same ID appears in the finalized ranks, game-data, and ratings filenames. A
+resume keeps the ID; a new `fresh` run creates a new one. Separate runs started
+during the same second can share an ID. Rankings retain their actual query time
+in the CSV's `queried_at_utc` column. Ratings continue from the existing DuckDB
+and are renamed to the run ID after the ratings stage succeeds. Failed ranks
+and game-data stages retain `.inprogress` working files. A failed incremental
+ratings refresh remains under the prior filename while its stage is incomplete;
+resume continues from that same rolling DuckDB.
 
 Ratings DuckDB details:
 - Table: `boardgame_ratings(game_id BIGINT, rating_round DOUBLE, username TEXT)`
@@ -343,7 +368,9 @@ scripts/ingest/fly_ingest.sh logs
 - `run game-data` requires completed rankings; `run ratings` requires completed
   game data; `run user-collections` requires completed ratings and is never
   selected by default.
-- A new run downloads fresh ranks and creates a fresh game-data DuckDB.
+- A new run downloads fresh ranks and creates a fresh game-data DuckDB by
+  default. `run fresh --continue-from-last` downloads fresh ranks while
+  continuing from the latest game-data DuckDB.
 - A failed or interrupted run resumes the game-data DuckDB created by that run.
 - Ratings reuse the existing ratings DuckDB and refresh only games that are behind the current game-data `numratings` values.
 - If BGG returns no record for an individual game ID, that ID is logged and skipped; the stage fails after 100 skipped IDs to detect broad API or data problems.
@@ -470,41 +497,110 @@ feature steps are conditional: run collaborative embeddings for collaborative
 recommendations, content embeddings for content or hybrid recommendations, and
 both when the deployed runtime uses both feature sets.
 
+Set `RUN_ID` to the shared suffix in the exported ranks, game-data, and
+ratings filenames. Pass it to every Phase 2 command so each transformation
+uses that exact collection run:
+
+```bash
+RUN_ID="<run_id>"
+```
+
 ### 2.A: Required step — Process and normalize relational outputs
 ```bash
-poetry run python -m data_pipeline.src.transform.data_processor
+poetry run python -m data_pipeline.src.transform.data_processor \
+  --run-id "$RUN_ID" --batch-size 10000
 ```
 
 Behavior:
 - Merges ranking + detailed game data
 - Normalizes relationship tables
-- Writes timestamped outputs under `data/transform/processed/<timestamp>/`
+- Reads and transforms game records in batches; tune `--batch-size` to trade
+  memory use against per-batch processing overhead (default: 10000).
+- Writes to a staging directory and publishes the processed directory after all
+  outputs finish successfully.
+- With `--run-id`, writes outputs under
+  `data/transform/processed/<run_id>/`
+- Add `--exclude-expansions` to this command to exclude expansions throughout
+  Phase 2. The choice is recorded with the processed run and used by the feature
+  steps.
 
 ### 2.B: Feature step — Generate collaborative filtering artifacts
 ```bash
-poetry run python -m data_pipeline.src.features.create_embeddings
+poetry run python -m data_pipeline.src.features.create_embeddings --run-id "$RUN_ID"
 ```
 
 Behavior:
 - Builds sparse recommendation artifacts from ratings data
+- Includes only game IDs from the processed snapshot in the collaborative
+  artifacts. The processed snapshot is built by joining game data to the run's
+  canonical ranks CSV, so stale ratings rows for IDs absent from ranks remain
+  stored in the source ratings database but do not enter these artifacts.
+- Calculates the minimum-ratings-per-user threshold from ratings for the
+  included game IDs only.
 - Writes embedding/mapping outputs used by backend recommender runtime
+- With `--run-id`, writes `game_embeddings_<run_id>.npz` and
+  `reverse_mappings_<run_id>.json`.
 
 ### 2.C: Feature step — Generate content-based artifacts
 ```bash
-poetry run python -m data_pipeline.src.features.create_content_embeddings
+poetry run python -m data_pipeline.src.features.create_content_embeddings --run-id "$RUN_ID"
 ```
 
 Behavior:
 - Builds content feature embeddings from processed game properties.
+- Uses the same processed run as step 2.A, including its expansion exclusion
+  setting.
 - Factors include:
   - strong: mechanics, categories, families, designers, artists
   - medium: suggested players, average-weight bucket, playtime bucket
   - light: publisher
 - Writes timestamped content artifacts under `backend/database/`:
-  - `content_embeddings_<timestamp>.npz`
-  - `content_reverse_mappings_<timestamp>.json`
-  - `content_feature_mappings_<timestamp>.json`
-  - `content_embeddings_metadata_<timestamp>.json`
+  - `content_embeddings_<run_id>.npz`
+  - `content_reverse_mappings_<run_id>.json`
+  - `content_feature_mappings_<run_id>.json`
+  - `content_embeddings_metadata_<run_id>.json`
+
+### 2.D: Feature step — Precompute similar games
+After generating both collaborative and content embeddings, create the ranked
+dialog recommendation lookup artifact:
+```bash
+poetry run python -m data_pipeline.src.features.generate_similar_games --run-id "$RUN_ID" --batch-size 4096
+```
+
+Set `--batch-size <count>` to change the number of source games processed and
+saved per batch; the default is 4096.
+
+Behavior:
+- Uses the collaborative and content embedding artifacts and processed
+  game-data snapshot with the selected run ID.
+- Uses that processed snapshot for both source and candidate games, so
+  expansions are absent when step 2.A used `--exclude-expansions`.
+- Applies the runtime hybrid scoring logic with its built-in default weights.
+  - Stores the top 10 game IDs for every processed game under
+  `backend/database/similar_games_<run_id>.json`.
+- The unified JSON maps each source game ID to an ordered list of similar game
+  IDs. Scores are used during ranking but aren’t included in the artifact.
+- Writes resumable JSON batch files under
+  `backend/database/similar_games_<run_id>.batches/`.
+  A completed batch is reused on restart when the input artifact signatures,
+  settings, and algorithm version still match.
+- Combines the batches into the unified artifact only after all batches finish,
+  then atomically publishes it. An existing unified artifact remains intact if
+  generation or combining fails.
+- Records source artifact names, format version, and scoring weights in the
+  batch directory’s `manifest.json`.
+- Logs progress, resume decisions, timings, and failures to
+  `logs/similar_games.log` (or `DATA_PIPELINE_LOG_DIR/similar_games.log` when
+  the log directory is overridden).
+
+Use `--run-id <run_id>` (or the existing `--timestamp` alias) to select a
+specific processed snapshot and its matching embedding artifacts. The default
+is the latest timestamped directory under `data/transform/processed/`.
+
+Phase 2 expects a completed collection artifact set with one shared run ID.
+An isolated `--only-stage` rerun creates only that stage's artifact and is not
+by itself a complete input set for all Phase 2 steps.
+
 
 ## Phase 3: Import data
 

@@ -86,12 +86,18 @@ def _load_ranks_dataframe(zip_bytes: bytes, queried_at_utc: str) -> pd.DataFrame
     return df
 
 
-def _save_ranks_dataframe(df_ranks: pd.DataFrame, queried_at_utc: str) -> Path:
+def _save_ranks_dataframe(
+    df_ranks: pd.DataFrame,
+    queried_at_utc: str,
+    run_id: str | None = None,
+    in_progress: bool = False,
+) -> Path:
     data_dir = Path(__file__).resolve().parents[3] / "data" / "ingest" / "ranks"
     data_dir.mkdir(parents=True, exist_ok=True)
-    output_file = (
-        data_dir / f"boardgame_ranks_{queried_at_utc[:10].replace('-', '')}.csv"
-    )
+    suffix = run_id or queried_at_utc[:10].replace("-", "")
+    if run_id and in_progress:
+        suffix = f"{suffix}.inprogress"
+    output_file = data_dir / f"boardgame_ranks_{suffix}.csv"
     df_ranks.to_csv(
         output_file,
         index=False,
@@ -117,6 +123,8 @@ def _http_get(url: str) -> requests.Response:
 def get_boardgame_ranks(
     ranks_zip_url: str,
     save_file: bool = False,
+    run_id: str | None = None,
+    in_progress: bool = False,
 ) -> pd.DataFrame:
     normalized_url = _normalize_ranks_zip_url(ranks_zip_url)
     if not normalized_url:
@@ -129,7 +137,9 @@ def get_boardgame_ranks(
     logger.info("Successfully loaded %d boardgames", len(df_bg_ranks))
 
     if save_file:
-        output_file = _save_ranks_dataframe(df_bg_ranks, queried_at_utc)
+        output_file = _save_ranks_dataframe(
+            df_bg_ranks, queried_at_utc, run_id, in_progress
+        )
         logger.info("Saved rankings to %s", output_file)
     return df_bg_ranks
 
@@ -146,6 +156,8 @@ def main() -> None:
             "after logging in to BGG."
         ),
     )
+    parser.add_argument("--run-id", default=None)
+    parser.add_argument("--in-progress", action="store_true")
     args = parser.parse_args()
 
     load_dotenv(find_dotenv())
@@ -159,7 +171,12 @@ def main() -> None:
             "https://boardgamegeek.com/data_dumps/bg_ranks after logging in."
         )
 
-    get_boardgame_ranks(ranks_zip_url=ranks_zip_url, save_file=True)
+    get_boardgame_ranks(
+        ranks_zip_url=ranks_zip_url,
+        save_file=True,
+        run_id=args.run_id,
+        in_progress=args.in_progress,
+    )
     logger.info("Successfully completed getting board game rankings")
 
 

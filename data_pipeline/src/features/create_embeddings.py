@@ -28,25 +28,47 @@ def resolve_embeddings_output_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "backend" / "database"
 
 
+def load_processed_game_ids(run_id: str) -> set[int]:
+    """Return game IDs present in this run's processed catalog snapshot."""
+    processed_dir = (
+        Path(__file__).resolve().parents[3]
+        / "data"
+        / "transform"
+        / "processed"
+        / str(run_id)
+    )
+    games_path = processed_dir / f"processed_games_data_{run_id}.csv"
+    if not games_path.is_file():
+        raise FileNotFoundError(f"Processed game data not found: {games_path}")
+
+    game_ids = pd.read_csv(
+        games_path,
+        sep="|",
+        escapechar="\\",
+        usecols=["id"],
+    )["id"]
+    valid_game_ids = set(
+        pd.to_numeric(game_ids, errors="coerce").dropna().astype("int64")
+    )
+    if not valid_game_ids:
+        raise ValueError(f"No processed game IDs found in {games_path}")
+    return valid_game_ids
+
+
 class GameRecommender:
-    def __init__(self, min_ratings_per_user: int = 3, exclude_expansions: bool = False):
+    def __init__(self, min_ratings_per_user: int = 3):
         """
         Initialize the recommender system.
 
         Args:
             min_ratings_per_user (int): Minimum number of ratings a user must have to be included
-            exclude_expansions (bool): Whether to exclude expansions from recommendations
         """
         self.min_ratings_per_user = min_ratings_per_user
-        self.exclude_expansions = exclude_expansions
         self.user_mapping = {}  # Maps user IDs to indices
         self.game_mapping = {}  # Maps game IDs to indices
         self.reverse_game_mapping = {}  # Maps indices back to game IDs
         self.rating_matrix = None
         self.game_embeddings = None
-        self.valid_game_ids = (
-            None  # Set of valid game IDs (non-expansions if exclude_expansions is True)
-        )
 
     def _create_rating_matrix(self, df: pd.DataFrame) -> sparse.csr_matrix:
         """
@@ -131,26 +153,6 @@ class GameRecommender:
         # Filter the matrix
         return rating_matrix[valid_user_indices]
 
-    def _load_valid_games(self):
-        """Load the set of valid game IDs from the ranks file."""
-        if not self.exclude_expansions:
-            return None
-
-        # Find the most recent ranks file
-        ranks_dir = Path(__file__).resolve().parents[3] / "data" / "ingest" / "ranks"
-        ranks_files = list(ranks_dir.glob("boardgame_ranks_*.csv"))
-        if not ranks_files:
-            logger.warning("No ranks files found, cannot exclude expansions")
-            return None
-
-        latest_ranks = max(ranks_files, key=lambda x: x.stat().st_mtime)
-        logger.info(f"Loading valid games from: {latest_ranks}")
-
-        # Read the ranks file and get non-expansion games
-        df_ranks = pd.read_csv(latest_ranks, sep="|", escapechar="\\")
-        valid_games = df_ranks[df_ranks["is_expansion"] == 0]["id"].tolist()
-        return set(str(gid) for gid in valid_games)
-
     def fit(self, df: pd.DataFrame) -> None:
         """
         Fit the recommender system to the input data.
@@ -165,17 +167,25 @@ class GameRecommender:
         # Compute game similarity matrix
         self.game_embeddings = normalize(self.rating_matrix.T, norm="l2", axis=1)
 
-    def fit_from_duckdb(self, ratings_duckdb_path: Path) -> None:
+    def fit_from_duckdb(
+        self,
+        ratings_duckdb_path: Path,
+        *,
+        allowed_game_ids: set[int] | None = None,
+    ) -> None:
         """Fit directly from DuckDB without building a wide DataFrame."""
         (
             game_matrix,
-            self.user_mapping,
             self.game_mapping,
             self.reverse_game_mapping,
         ) = load_sparse_ratings_from_duckdb(
             ratings_duckdb_path,
             min_ratings_per_user=self.min_ratings_per_user,
+            allowed_game_ids=allowed_game_ids,
         )
+        # User indices are needed to build the matrix, but usernames are not
+        # retained after the matrix is constructed in this path.
+        self.user_mapping = {}
         self.game_embeddings = normalize(game_matrix, norm="l2", axis=1, copy=False)
         # Keep the historical user-by-game attribute without copying the data.
         self.rating_matrix = self.game_embeddings.T
@@ -278,14 +288,17 @@ def load_wide_ratings_from_duckdb(ratings_duckdb_path: Path) -> pd.DataFrame:
 
 
 def load_sparse_ratings_from_duckdb(
-    ratings_duckdb_path: Path, *, min_ratings_per_user: int = 3
-) -> tuple[sparse.csr_matrix, dict[str, int], dict[int, int], dict[int, int]]:
+    ratings_duckdb_path: Path,
+    *,
+    min_ratings_per_user: int = 3,
+    allowed_game_ids: set[int] | None = None,
+) -> tuple[sparse.csr_matrix, dict[int, int], dict[int, int]]:
     """Load ratings as a game-by-user CSR matrix using bounded streaming.
 
-    User and game IDs are assigned in DuckDB. A first query computes the CSR
-    row sizes; a second query streams the ratings into preallocated CSR arrays.
-    This avoids the wide Pandas representation, COO arrays, and global result
-    sorting used by the legacy path.
+    User indices are assigned in DuckDB and game IDs are optionally restricted
+    to a processed game set. Game row sizes are streamed before ratings are
+    streamed into preallocated CSR arrays. This avoids retaining complete query
+    result lists, the wide Pandas representation, COO arrays, and global sorting.
     """
     if min_ratings_per_user < 1:
         raise ValueError("min_ratings_per_user must be positive")
@@ -301,77 +314,107 @@ def load_sparse_ratings_from_duckdb(
         connection.execute("SET threads = 1")
         connection.execute("SET preserve_insertion_order = false")
 
-        user_rows = connection.execute(
+        if allowed_game_ids is not None:
+            allowed_games = pd.DataFrame(
+                {"game_id": pd.Series(sorted(allowed_game_ids), dtype="int64")}
+            )
+            connection.register("allowed_games", allowed_games)
+            connection.execute(
+                """
+                CREATE TEMP VIEW scoped_ratings AS
+                SELECT ratings.game_id, ratings.rating_round, ratings.username
+                FROM boardgame_ratings AS ratings
+                INNER JOIN allowed_games AS allowed
+                    ON allowed.game_id = ratings.game_id
+                """
+            )
+        else:
+            connection.execute(
+                """
+                CREATE TEMP VIEW scoped_ratings AS
+                SELECT game_id, rating_round, username
+                FROM boardgame_ratings
+                """
+            )
+
+        user_count = connection.execute(
             """
-            SELECT username, count(*) AS rating_count,
-                   row_number() OVER (ORDER BY username) - 1 AS user_idx
-            FROM boardgame_ratings
-            GROUP BY username
-            HAVING count(*) >= ?
-            ORDER BY user_idx
+            SELECT count(*)
+            FROM (
+                SELECT username
+                FROM scoped_ratings
+                GROUP BY username
+                HAVING count(*) >= ?
+            ) eligible_users
             """,
             [min_ratings_per_user],
-        ).fetchall()
-        game_rows = connection.execute(
+        ).fetchone()[0]
+        # Keep both streaming queries on this connection so they can see the
+        # connection-local scoped_ratings view.
+        game_query = connection
+        game_query.execute(
             """
             WITH eligible_users AS (
                 SELECT username
-                FROM boardgame_ratings
+                FROM scoped_ratings
                 GROUP BY username
                 HAVING count(*) >= ?
             )
             SELECT games.game_id,
-                   count(eligible.username) AS rating_count,
-                   row_number() OVER (ORDER BY games.game_id) - 1 AS game_idx
-            FROM (SELECT DISTINCT game_id FROM boardgame_ratings) AS games
-            LEFT JOIN boardgame_ratings AS ratings
+                   count(eligible.username) AS rating_count
+            FROM (SELECT DISTINCT game_id FROM scoped_ratings) AS games
+            LEFT JOIN scoped_ratings AS ratings
                 ON ratings.game_id = games.game_id
             LEFT JOIN eligible_users AS eligible
                 ON eligible.username = ratings.username
             GROUP BY games.game_id
-            ORDER BY game_idx
+            ORDER BY games.game_id
             """,
             [min_ratings_per_user],
-        ).fetchall()
+        )
 
-        user_mapping = {str(row[0]): int(row[2]) for row in user_rows}
-        game_mapping = {int(row[0]): int(row[2]) for row in game_rows}
-        reverse_game_mapping = {
-            index: game_id for game_id, index in game_mapping.items()
-        }
-        game_counts = np.zeros(len(game_rows), dtype=np.int64)
-        for _, rating_count, game_idx in game_rows:
-            game_counts[int(game_idx)] = int(rating_count)
+        game_mapping: dict[int, int] = {}
+        reverse_game_mapping: dict[int, int] = {}
+        game_counts: list[int] = []
+        while batch := game_query.fetchmany(100_000):
+            for game_id, rating_count in batch:
+                game_id = int(game_id)
+                game_idx = len(game_counts)
+                game_mapping[game_id] = game_idx
+                reverse_game_mapping[game_idx] = game_id
+                game_counts.append(int(rating_count))
+
+        game_counts_array = np.asarray(game_counts, dtype=np.int64)
         indptr = np.empty(len(game_counts) + 1, dtype=np.int64)
         indptr[0] = 0
-        np.cumsum(game_counts, out=indptr[1:])
+        np.cumsum(game_counts_array, out=indptr[1:])
+        del game_counts, game_counts_array
 
         # Build game-by-user CSR directly. The streamed rows need not be sorted:
         # each user's next available position is tracked independently.
         indices = np.empty(int(indptr[-1]), dtype=np.int32)
         data = np.empty(int(indptr[-1]), dtype=np.float32)
         next_positions = indptr[:-1].copy()
-        ratings_query = connection.cursor()
+        ratings_query = connection
         ratings_query.execute(
             """
             WITH eligible_users AS (
                 SELECT username, row_number() OVER (ORDER BY username) - 1 AS user_idx
-                FROM boardgame_ratings
+                FROM scoped_ratings
                 GROUP BY username
                 HAVING count(*) >= ?
-            ), game_mapping AS (
-                SELECT game_id, row_number() OVER (ORDER BY game_id) - 1 AS game_idx
-                FROM (SELECT DISTINCT game_id FROM boardgame_ratings)
             )
-            SELECT g.game_idx, u.user_idx, r.rating_round
-            FROM boardgame_ratings AS r
+            SELECT r.game_id, u.user_idx, r.rating_round
+            FROM scoped_ratings AS r
             INNER JOIN eligible_users AS u ON u.username = r.username
-            INNER JOIN game_mapping AS g ON g.game_id = r.game_id
             """,
             [min_ratings_per_user],
         )
         while batch := ratings_query.fetchmany(100_000):
-            for game_idx, user_idx, rating in batch:
+            for game_id, user_idx, rating in batch:
+                game_idx = game_mapping.get(int(game_id))
+                if game_idx is None:
+                    continue
                 position = next_positions[int(game_idx)]
                 indices[position] = int(user_idx)
                 data[position] = float(rating)
@@ -381,9 +424,9 @@ def load_sparse_ratings_from_duckdb(
 
     matrix = sparse.csr_matrix(
         (data, indices, indptr),
-        shape=(len(game_mapping), len(user_mapping)),
+        shape=(len(game_mapping), int(user_count)),
     )
-    return matrix, user_mapping, game_mapping, reverse_game_mapping
+    return matrix, game_mapping, reverse_game_mapping
 
 
 def main():
@@ -399,9 +442,9 @@ def main():
             help="Minimum number of ratings per user (default: 3)",
         )
         parser.add_argument(
-            "--exclude-expansions",
-            action="store_true",
-            help="Exclude expansions from recommendations",
+            "--run-id",
+            default=None,
+            help="Collection run ID to use for ratings and output artifacts.",
         )
         args = parser.parse_args()
 
@@ -413,23 +456,31 @@ def main():
         if not ratings_files:
             raise FileNotFoundError("No ratings files found")
 
-        latest_ratings = max(ratings_files, key=lambda x: x.stat().st_mtime)
+        latest_ratings = (
+            ratings_dir / f"boardgame_ratings_{args.run_id}.duckdb"
+            if args.run_id
+            else max(ratings_files, key=lambda x: x.stat().st_mtime)
+        )
+        if not latest_ratings.is_file():
+            raise FileNotFoundError(
+                f"Ratings artifact for run {args.run_id} not found: {latest_ratings}"
+            )
         logger.info(f"Using ratings file: {latest_ratings}")
 
         # Initialize and train the recommender
-        recommender = GameRecommender(
-            min_ratings_per_user=args.min_ratings,
-            exclude_expansions=args.exclude_expansions,
+        timestamp = args.run_id or latest_ratings.stem.split("_")[-1]
+        allowed_game_ids = load_processed_game_ids(timestamp)
+        logger.info(
+            "Restricting collaborative artifacts to %d games in processed run %s",
+            len(allowed_game_ids),
+            timestamp,
         )
 
-        # Load valid games if excluding expansions
-        if args.exclude_expansions:
-            recommender.valid_game_ids = recommender._load_valid_games()
-
-        recommender.fit_from_duckdb(latest_ratings)
-
-        # Get timestamp from ratings file
-        timestamp = latest_ratings.stem.split("_")[-1]
+        recommender = GameRecommender(min_ratings_per_user=args.min_ratings)
+        recommender.fit_from_duckdb(
+            latest_ratings,
+            allowed_game_ids=allowed_game_ids,
+        )
 
         # Save game embeddings as npz
         database_dir = resolve_embeddings_output_dir()

@@ -132,7 +132,7 @@ present, regardless of whether the first run was started through `local`,
 
 The ownership record must identify, at minimum:
 
-- run ID;
+- invocation run ID;
 - target shorthand;
 - image identity;
 - start time in UTC;
@@ -140,6 +140,22 @@ The ownership record must identify, at minimum:
 
 Recovery of stale ownership must be an explicit operator action after checking
 the target status. A normal resume must not silently take over a live run.
+
+The orchestrator also persists a logical `pipeline_run_id` in its run state.
+It is created once for a fresh collection run and remains stable across stage
+retries and resumes. Finalized ranks, game-data, and ratings artifacts use this
+ID (numeric UTC Unix seconds) as their shared suffix. Separate runs started
+during the same second can share an ID. The ownership record may include it as
+`pipeline_run_id`; its existing `run_id` remains the per-invocation lock ID.
+
+Ranks and game-data stages keep `.inprogress` files while running and promote
+them to the shared run-ID filename after success. The ratings stage continues
+the rolling DuckDB in place and assigns the current run ID to its filename only
+after success. If a ratings attempt fails, partial inserts remain in the
+rolling database under its previous name and are resumed from that same file.
+The actual ranks query time remains in the CSV data. Phase 2 receives the
+collection run ID explicitly and uses it for processed and recommendation
+artifacts.
 
 Separate target workspaces may be used when operators intentionally run
 independent datasets, but a workspace must never be shared concurrently.
