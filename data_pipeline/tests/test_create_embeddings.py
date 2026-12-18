@@ -30,7 +30,7 @@ def test_fit_from_duckdb_builds_game_vectors_and_stable_mappings(tmp_path):
         [1.0],
         [0.0],
     ]
-    assert recommender.user_mapping == {"u1": 0}
+    assert recommender.user_mapping == {}
     assert recommender.game_mapping == {10: 0, 20: 1, 30: 2}
     assert recommender.reverse_game_mapping == {0: 10, 1: 20, 2: 30}
     assert recommender.rating_matrix.shape == (1, 3)

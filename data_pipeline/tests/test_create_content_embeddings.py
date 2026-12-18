@@ -78,7 +78,7 @@ def test_build_content_feature_matrix_builds_nonempty_matrix(tmp_path: Path) -> 
         ),
     )
 
-    matrix, row_to_game, col_to_feature, game_to_row = build_content_feature_matrix(
+    matrix, row_to_game, col_to_feature, game_count = build_content_feature_matrix(
         processed_dir=processed_dir,
         timestamp=ts,
         strong_weight=1.0,
@@ -92,7 +92,7 @@ def test_build_content_feature_matrix_builds_nonempty_matrix(tmp_path: Path) -> 
     assert matrix.shape[1] > 0
     assert matrix.nnz > 0
     assert row_to_game == {0: 1, 1: 2}
-    assert game_to_row == {1: 0, 2: 1}
+    assert game_count == 2
     features = set(col_to_feature.values())
     assert {
         "mechanics:10",

@@ -1,6 +1,8 @@
 import argparse
 import json
 import logging
+import os
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -99,10 +101,21 @@ def _weight_bucket(avg_weight: Any) -> str | None:
     return "weight:heavy"
 
 
-def _load_csv(path: Path) -> pd.DataFrame:
+def _load_csv(path: Path, *, usecols: set[str] | None = None) -> pd.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"Missing required file: {path}")
-    return pd.read_csv(path, sep="|", escapechar="\\", low_memory=False)
+    selected_columns = set(usecols) if usecols is not None else None
+    return pd.read_csv(
+        path,
+        sep="|",
+        escapechar="\\",
+        low_memory=False,
+        usecols=(
+            (lambda column: column in selected_columns)
+            if selected_columns is not None
+            else None
+        ),
+    )
 
 
 def _add_feature(
@@ -128,9 +141,12 @@ def build_content_feature_matrix(
     light_weight: float,
     publisher_weight: float,
     include_not_recommended: bool,
-) -> tuple[sparse.csr_matrix, dict[int, int], dict[int, str], dict[int, str]]:
+) -> tuple[sparse.csr_matrix, dict[int, int], dict[int, str], int]:
     base_file = processed_dir / f"processed_games_data_{timestamp}.csv"
-    base_df = _load_csv(base_file)
+    base_df = _load_csv(
+        base_file,
+        usecols={"id", "playingtime", "averageweight"},
+    )
     required_base_cols = {"id", "playingtime", "averageweight"}
     missing = required_base_cols - set(base_df.columns)
     if missing:
@@ -142,6 +158,7 @@ def build_content_feature_matrix(
     game_ids = sorted(set(game_ids))
     game_to_row = {game_id: idx for idx, game_id in enumerate(game_ids)}
     row_to_game = {idx: game_id for game_id, idx in game_to_row.items()}
+    del game_ids
 
     game_feature_weights: dict[int, dict[str, float]] = defaultdict(dict)
 
@@ -151,7 +168,7 @@ def build_content_feature_matrix(
         if not relation_file.exists():
             logger.warning("Skipping missing relation file: %s", relation_file)
             continue
-        rel_df = _load_csv(relation_file)
+        rel_df = _load_csv(relation_file, usecols={"game_id", id_col})
         if "game_id" not in rel_df.columns or id_col not in rel_df.columns:
             logger.warning(
                 "Skipping relation file with missing columns: %s", relation_file
@@ -160,7 +177,6 @@ def build_content_feature_matrix(
         use_weight = (
             publisher_weight if relation_name == "publishers" else strong_weight
         )
-        rel_df = rel_df[["game_id", id_col]].copy()
         rel_df["game_id"] = pd.to_numeric(rel_df["game_id"], errors="coerce")
         rel_df[id_col] = pd.to_numeric(rel_df[id_col], errors="coerce")
         rel_df = rel_df.dropna(subset=["game_id", id_col]).drop_duplicates()
@@ -197,18 +213,21 @@ def build_content_feature_matrix(
                 weight=medium_weight,
                 game_feature_weights=game_feature_weights,
             )
+    del base_df
+    if "rel_df" in locals():
+        del rel_df
     # Suggested players as medium signal.
     suggested_file = (
         processed_dir / f"processed_games_suggested_num_players_{timestamp}.csv"
     )
     if suggested_file.exists():
-        suggested_df = _load_csv(suggested_file)
+        suggested_df = _load_csv(
+            suggested_file,
+            usecols={"game_id", "player_count", "recommendation_level"},
+        )
         if {"game_id", "player_count", "recommendation_level"} <= set(
             suggested_df.columns
         ):
-            suggested_df = suggested_df[
-                ["game_id", "player_count", "recommendation_level"]
-            ].copy()
             suggested_df["game_id"] = pd.to_numeric(
                 suggested_df["game_id"], errors="coerce"
             )
@@ -238,6 +257,7 @@ def build_content_feature_matrix(
                     weight=medium_weight,
                     game_feature_weights=game_feature_weights,
                 )
+            del suggested_df
         else:
             logger.warning(
                 "Skipping suggested players features; missing columns in %s",
@@ -276,9 +296,12 @@ def build_content_feature_matrix(
         shape=(len(game_to_row), len(feature_to_col)),
         dtype=np.float32,
     ).tocsr()
+    del row_idx, col_idx, values
+    game_count = len(game_to_row)
+    del game_to_row, game_feature_weights, feature_to_col, all_features
 
-    content_matrix = normalize(raw_matrix, norm="l2", axis=1)
-    return content_matrix, row_to_game, col_to_feature, game_to_row
+    content_matrix = normalize(raw_matrix, norm="l2", axis=1, copy=False)
+    return content_matrix, row_to_game, col_to_feature, game_count
 
 
 def parse_args() -> argparse.Namespace:
@@ -293,9 +316,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--timestamp",
+        "--run-id",
+        dest="timestamp",
         type=str,
         default=None,
-        help="Optional processed timestamp dir name. Uses latest when omitted.",
+        help="Processed run ID/directory name. Uses latest when omitted.",
     )
     parser.add_argument(
         "--strong-weight",
@@ -338,7 +363,7 @@ def main() -> int:
         raise FileNotFoundError(f"Processed dir not found: {processed_dir}")
 
     logger.info("Building content embeddings from processed dir: %s", processed_dir)
-    matrix, row_to_game, col_to_feature, game_to_row = build_content_feature_matrix(
+    matrix, row_to_game, col_to_feature, game_count = build_content_feature_matrix(
         processed_dir=processed_dir,
         timestamp=timestamp,
         strong_weight=args.strong_weight,
@@ -356,31 +381,49 @@ def main() -> int:
     feature_map_path = output_dir / f"content_feature_mappings_{timestamp}.json"
     metadata_path = output_dir / f"content_embeddings_metadata_{timestamp}.json"
 
-    sparse.save_npz(matrix_path, matrix)
-    with game_map_path.open("w", encoding="utf-8") as handle:
-        json.dump(row_to_game, handle)
-    with feature_map_path.open("w", encoding="utf-8") as handle:
-        json.dump(col_to_feature, handle)
-    with metadata_path.open("w", encoding="utf-8") as handle:
-        json.dump(
-            {
-                "timestamp": timestamp,
-                "matrix_shape": [int(matrix.shape[0]), int(matrix.shape[1])],
-                "nnz": int(matrix.nnz),
-                "weights": {
-                    "strong_weight": args.strong_weight,
-                    "medium_weight": args.medium_weight,
-                    "light_weight": args.light_weight,
-                    "publisher_weight": args.publisher_weight,
+    with tempfile.TemporaryDirectory(
+        prefix=f".content_embeddings_{timestamp}.", dir=output_dir
+    ) as temporary_dir:
+        temporary_dir = Path(temporary_dir)
+        staged_matrix_path = temporary_dir / matrix_path.name
+        staged_game_map_path = temporary_dir / game_map_path.name
+        staged_feature_map_path = temporary_dir / feature_map_path.name
+        staged_metadata_path = temporary_dir / metadata_path.name
+
+        sparse.save_npz(staged_matrix_path, matrix)
+        with staged_game_map_path.open("w", encoding="utf-8") as handle:
+            json.dump(row_to_game, handle)
+        with staged_feature_map_path.open("w", encoding="utf-8") as handle:
+            json.dump(col_to_feature, handle)
+        with staged_metadata_path.open("w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "timestamp": timestamp,
+                    "run_id": timestamp,
+                    "matrix_shape": [int(matrix.shape[0]), int(matrix.shape[1])],
+                    "nnz": int(matrix.nnz),
+                    "weights": {
+                        "strong_weight": args.strong_weight,
+                        "medium_weight": args.medium_weight,
+                        "light_weight": args.light_weight,
+                        "publisher_weight": args.publisher_weight,
+                    },
+                    "include_not_recommended": bool(args.include_not_recommended),
+                    "game_count": game_count,
+                    "feature_count": len(col_to_feature),
                 },
-                "include_not_recommended": bool(args.include_not_recommended),
-                "game_count": len(game_to_row),
-                "feature_count": len(col_to_feature),
-            },
-            handle,
-            indent=2,
-            sort_keys=True,
-        )
+                handle,
+                indent=2,
+                sort_keys=True,
+            )
+
+        for staged_path, final_path in (
+            (staged_matrix_path, matrix_path),
+            (staged_game_map_path, game_map_path),
+            (staged_feature_map_path, feature_map_path),
+            (staged_metadata_path, metadata_path),
+        ):
+            os.replace(staged_path, final_path)
 
     logger.info("Saved content embeddings: %s", matrix_path)
     logger.info("Saved content game mappings: %s", game_map_path)

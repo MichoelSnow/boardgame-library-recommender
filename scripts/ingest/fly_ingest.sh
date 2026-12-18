@@ -21,7 +21,7 @@ Usage:
   scripts/ingest/fly_ingest.sh maintenance start [--for <duration>]
   scripts/ingest/fly_ingest.sh maintenance stop|status
   scripts/ingest/fly_ingest.sh machine status|shell
-  scripts/ingest/fly_ingest.sh run ranks|game-data|ratings|user-collections|fresh|resume [user collection options]
+  scripts/ingest/fly_ingest.sh run ranks|game-data|ratings|user-collections|fresh|resume [--continue-from-last] [user collection options]
   scripts/ingest/fly_ingest.sh deploy
   scripts/ingest/fly_ingest.sh secrets sync
   scripts/ingest/fly_ingest.sh resize --memory <mb>
@@ -269,7 +269,14 @@ run_command() {
       start_run "$PIPELINE_COMMAND --only-stage get_ranks"
       ;;
     game-data)
-      start_run "$PIPELINE_COMMAND --only-stage get_game_data"
+      case "$#" in
+        0) start_run "$PIPELINE_COMMAND --only-stage get_game_data" ;;
+        1)
+          [ "$1" = "--continue-from-last" ] || { usage; exit 1; }
+          start_run "$PIPELINE_COMMAND --only-stage get_game_data --continue-from-last"
+          ;;
+        *) usage; exit 1 ;;
+      esac
       ;;
     ratings)
       [ "$#" -eq 0 ] || { usage; exit 1; }
@@ -304,12 +311,24 @@ run_command() {
       start_run "$collection_command"
       ;;
     fresh)
-      [ "$#" -eq 0 ] || { usage; exit 1; }
-      start_run "$PIPELINE_COMMAND --reset-state"
+      case "$#" in
+        0) start_run "$PIPELINE_COMMAND --reset-state" ;;
+        1)
+          [ "$1" = "--continue-from-last" ] || { usage; exit 1; }
+          start_run "$PIPELINE_COMMAND --reset-state --continue-from-last"
+          ;;
+        *) usage; exit 1 ;;
+      esac
       ;;
     resume)
-      [ "$#" -eq 0 ] || { usage; exit 1; }
-      start_run "$PIPELINE_COMMAND"
+      case "$#" in
+        0) start_run "$PIPELINE_COMMAND" ;;
+        1)
+          [ "$1" = "--continue-from-last" ] || { usage; exit 1; }
+          start_run "$PIPELINE_COMMAND --continue-from-last"
+          ;;
+        *) usage; exit 1 ;;
+      esac
       ;;
     *)
       usage

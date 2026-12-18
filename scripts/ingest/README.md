@@ -123,6 +123,17 @@ scripts/ingest/fly_ingest.sh run fresh       # all stages, new state and data
 scripts/ingest/fly_ingest.sh run resume      # first incomplete stage onward
 ```
 
+For a fresh run that fetches new ranks but continues game-data collection from
+the latest existing game-data DuckDB, use:
+
+```bash
+scripts/ingest/ingest.sh --target remote run fresh --continue-from-last
+```
+
+The same `--continue-from-last` option is accepted with `run game-data` and
+`run resume`. Ratings already continues its existing DuckDB by default; ranks
+does not accept this option.
+
 User collection options can be passed through the target-neutral operator:
 
 ```bash

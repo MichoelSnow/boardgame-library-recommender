@@ -133,18 +133,23 @@ def _run_game_data_ingest(
     save_every_n_batches: int,
     log_level: str,
     simple_mode: bool,
+    run_id: str | None = None,
+    in_progress: bool = False,
 ) -> pd.DataFrame:
     current_level = logger.level
     logger.setLevel(getattr(logging, log_level.upper()))
 
     logger.info("Starting to fetch data for %d boardgames", len(boardgame_ranks))
-    query_time = int(time())
+    query_time = int(run_id) if run_id is not None else int(time())
     data_dir = Path(__file__).resolve().parents[3] / "data" / "ingest" / "game_data"
     data_dir.mkdir(parents=True, exist_ok=True)
 
     filename_prefix = "boardgame_simple_data" if simple_mode else "boardgame_data"
+    filename_suffix = (
+        f"{query_time}.inprogress" if run_id and in_progress else str(query_time)
+    )
     save_path = (
-        existing_store_path or data_dir / f"{filename_prefix}_{query_time}.duckdb"
+        existing_store_path or data_dir / f"{filename_prefix}_{filename_suffix}.duckdb"
     )
     conn = duckdb.connect(str(save_path))
     _initialize_game_data_store(conn)
@@ -260,6 +265,8 @@ def get_boardgame_data(
     batch_size: int = 20,
     save_every_n_batches: int = 1,
     log_level: str = "INFO",
+    run_id: str | None = None,
+    in_progress: bool = False,
 ):
     """
     Fetch detailed information for each board game from BGG API.
@@ -285,6 +292,8 @@ def get_boardgame_data(
         save_every_n_batches=save_every_n_batches,
         log_level=log_level,
         simple_mode=False,
+        run_id=run_id,
+        in_progress=in_progress,
     )
 
 
@@ -611,6 +620,8 @@ def get_simple_game_data(
     batch_size: int = 20,
     save_every_n_batches: int = 1,
     log_level: str = "INFO",
+    run_id: str | None = None,
+    in_progress: bool = False,
 ):
     """
     Fetch basic game information for each board game from BGG API using a simplified approach.
@@ -636,6 +647,8 @@ def get_simple_game_data(
         save_every_n_batches=save_every_n_batches,
         log_level=log_level,
         simple_mode=True,
+        run_id=run_id,
+        in_progress=in_progress,
     )
 
 
@@ -661,6 +674,8 @@ def main():
             default=1,
             help="Save data after every N batches (default: 1)",
         )
+        parser.add_argument("--run-id", default=None)
+        parser.add_argument("--in-progress", action="store_true")
         args = parser.parse_args()
 
         # Get the most recent rankings file
@@ -672,7 +687,20 @@ def main():
         if not ranks_files:
             raise FileNotFoundError("No rankings files found")
 
-        latest_ranks = latest_file(ranks_dir, "boardgame_ranks_*.csv")
+        run_ranks = (
+            ranks_dir / f"boardgame_ranks_{args.run_id}.csv" if args.run_id else None
+        )
+        if run_ranks is not None and not run_ranks.is_file():
+            working_ranks = ranks_dir / f"boardgame_ranks_{args.run_id}.inprogress.csv"
+            if working_ranks.is_file():
+                raise FileNotFoundError(
+                    f"Rankings for run {args.run_id} have not been finalized: "
+                    f"{working_ranks}"
+                )
+        if run_ranks is not None and run_ranks.is_file():
+            latest_ranks = run_ranks
+        else:
+            latest_ranks = latest_file(ranks_dir, "boardgame_ranks_*.csv")
         logger.info(f"Using rankings file: {latest_ranks}")
 
         # Read rankings
@@ -688,8 +716,28 @@ def main():
                 if args.simple
                 else "boardgame_data_*.duckdb"
             )
+            run_store = None
+            if args.run_id:
+                run_prefix = file_pattern.split("*")[0]
+                working_store = game_data_dir / (
+                    f"{run_prefix}{args.run_id}.inprogress.duckdb"
+                )
+                final_store = game_data_dir / f"{run_prefix}{args.run_id}.duckdb"
+                run_store = (
+                    working_store
+                    if working_store.is_file()
+                    else final_store
+                    if final_store.is_file()
+                    else None
+                )
             game_files = list(game_data_dir.glob(file_pattern))
-            if game_files:
+            if run_store is not None:
+                latest_games = run_store
+                logger.info(
+                    "Continuing from this run's game data store: %s", latest_games
+                )
+                existing_store_path = latest_games
+            elif game_files:
                 latest_games = latest_file(game_data_dir, file_pattern)
                 logger.info(f"Continuing from game data store: {latest_games}")
                 existing_store_path = latest_games
@@ -701,6 +749,8 @@ def main():
                 existing_store_path=existing_store_path,
                 batch_saves=True,
                 save_every_n_batches=args.save_every_n_batches,
+                run_id=args.run_id,
+                in_progress=args.in_progress,
             )
         else:
             df_games = get_boardgame_data(
@@ -708,6 +758,8 @@ def main():
                 existing_store_path=existing_store_path,
                 batch_saves=True,
                 save_every_n_batches=args.save_every_n_batches,
+                run_id=args.run_id,
+                in_progress=args.in_progress,
             )
         logger.info("Successfully completed getting board game data")
         return df_games

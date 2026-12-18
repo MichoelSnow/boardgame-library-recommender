@@ -289,20 +289,35 @@ def _container_state(profile: Profile) -> str | None:
 
 
 def _run_arguments(
-    mode: str, user_collection_arguments: Sequence[str] = ()
+    mode: str,
+    user_collection_arguments: Sequence[str] = (),
+    *,
+    continue_from_last: bool = False,
 ) -> list[str]:
     if mode == "fresh":
         if user_collection_arguments:
             raise OperatorError(
                 "user collection arguments require the user-collections run mode"
             )
-        return ["--reset-state"]
+        arguments = ["--reset-state"]
+        if continue_from_last:
+            arguments.append("--continue-from-last")
+        return arguments
     if mode == "resume":
         if user_collection_arguments:
             raise OperatorError(
                 "user collection arguments require the user-collections run mode"
             )
-        return []
+        return ["--continue-from-last"] if continue_from_last else []
+    if mode == "game-data":
+        arguments = ["--only-stage", STAGE_OPTIONS[mode]]
+        if continue_from_last:
+            arguments.append("--continue-from-last")
+        return arguments
+    if continue_from_last:
+        raise OperatorError(
+            "--continue-from-last is only available for fresh, game-data, and resume runs"
+        )
     if mode == "user-collections":
         return [
             "--include-user-collections",
@@ -324,6 +339,8 @@ def start_run(
     profile: Profile,
     mode: str,
     user_collection_arguments: Sequence[str] = (),
+    *,
+    continue_from_last: bool = False,
 ) -> int:
     require_docker(profile)
     existing_state = _container_state(profile)
@@ -345,6 +362,7 @@ def start_run(
         run_id,
         parsed_env,
         user_collection_arguments,
+        continue_from_last=continue_from_last,
     )
     result = _run(command, profile, capture=True, environment=environment)
     print(f"Started {profile.target} ingest container {result.stdout.strip()}")
@@ -359,6 +377,8 @@ def _build_run_command(
     run_id: str,
     env_names: Sequence[str] = (),
     user_collection_arguments: Sequence[str] = (),
+    *,
+    continue_from_last: bool = False,
 ) -> list[str]:
     command = [
         "docker",
@@ -392,7 +412,11 @@ def _build_run_command(
             "run",
             "python",
             "scripts/data_pipeline/run_ingest_pipeline.py",
-            *_run_arguments(mode, user_collection_arguments),
+            *_run_arguments(
+                mode,
+                user_collection_arguments,
+                continue_from_last=continue_from_last,
+            ),
         ]
     )
     return command
@@ -768,6 +792,14 @@ def parse_args() -> argparse.Namespace:
             "resume",
         ),
     )
+    run_parser.add_argument(
+        "--continue-from-last",
+        action="store_true",
+        help=(
+            "For fresh, game-data, or resume runs, continue game data from the "
+            "latest DuckDB when applicable."
+        ),
+    )
     run_parser.add_argument("--user-collection-batch-size", type=int)
     run_parser.add_argument("--user-collection-refresh", action="store_true")
     run_parser.add_argument("--user-collection-refresh-threshold-percent", type=float)
@@ -804,8 +836,20 @@ def main() -> int:
         if args.command == "run":
             user_collection_arguments = _user_collection_arguments(args)
             if profile.target == "fly":
-                return fly_command(["run", args.mode, *user_collection_arguments])
-            return start_run(profile, args.mode, user_collection_arguments)
+                return fly_command(
+                    [
+                        "run",
+                        args.mode,
+                        *(["--continue-from-last"] if args.continue_from_last else []),
+                        *user_collection_arguments,
+                    ]
+                )
+            return start_run(
+                profile,
+                args.mode,
+                user_collection_arguments,
+                continue_from_last=args.continue_from_last,
+            )
         if args.command == "status":
             return show_status(profile)
         if args.command == "logs":

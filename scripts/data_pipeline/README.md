@@ -42,7 +42,15 @@ interface and target-specific options.
     the failed stage.
 - Run lifecycle:
   - A completed state starts a new run on the next invocation.
-  - A new run fetches fresh ranks and creates a fresh game-data DuckDB.
+  - A new full run stores one numeric UTC run ID in `run_state.json`; stage
+    retries and `run resume` keep that ID. The run owner record stores it as
+    `pipeline_run_id` alongside the invocation-level `run_id`.
+  - A standalone `--only-stage` rerun after a completed run gets a new pipeline
+    run ID. It refreshes only that stage's artifact, so it does not form a
+    complete same-ID artifact set for the Phase 2 workflow.
+  - A new run fetches fresh ranks and creates a fresh game-data DuckDB by
+    default. `run fresh --continue-from-last` fetches fresh ranks while
+    continuing from the latest game-data DuckDB.
   - A failed or incomplete state resumes from the first incomplete stage, including the new game-data DuckDB.
   - Ratings continue from the existing ratings DuckDB and refresh only stale games.
   - Game IDs missing from an otherwise valid BGG response are logged and skipped; the stage fails at 100 skipped IDs.
@@ -50,6 +58,11 @@ interface and target-specific options.
     incomplete vote counts and versions without width are skipped; nonblank
     invalid numeric values raise an error with game and field context.
   - After the game-data stage succeeds, superseded ranks CSVs, game-data DuckDB files, and orphaned WAL files are removed before ratings begins; the latest ranks and game-data files are retained.
+  - Successful ranks and game-data stages promote their `.inprogress` files to
+    run-ID filenames. Ratings keep the rolling incremental DuckDB and rename
+    it to the current run ID after the stage succeeds. If ratings fail, the
+    database may contain partial inserts but remains under its previous name;
+    the incomplete stage status and retry use that same rolling store.
   - `--reset-state` remains available to force a new run manually.
 
 For a stage-only invocation, use `--only-stage` directly or use the Fly

@@ -56,6 +56,7 @@ def get_boardgame_ratings(
     log_level: str = "INFO",
     keep_partial_ratings: bool = False,
     update_numratings: bool = False,
+    game_data_store_path: Path | None = None,
 ):
     """
     Fetch user ratings for each board game from BGG API.
@@ -85,8 +86,8 @@ def get_boardgame_ratings(
     game_data_dir.mkdir(parents=True, exist_ok=True)
 
     # Initialize DuckDB persistent store for ratings
+    query_time = int(time())
     if ratings_store_path is None:
-        query_time = int(time())
         ratings_store_path = ratings_dir / f"boardgame_ratings_{query_time}.duckdb"
     duckdb_path = ratings_store_path
     logger.info("Using ratings DuckDB store: %s", duckdb_path)
@@ -222,7 +223,7 @@ def get_boardgame_ratings(
 
             # Update numratings if requested
             if update_numratings:
-                game_data_save_path = (
+                game_data_save_path = game_data_store_path or (
                     game_data_dir / f"boardgame_data_{query_time}.duckdb"
                 )
                 logger.info("Updating number of ratings for games with missing ratings")
@@ -474,6 +475,8 @@ def main():
             action="store_true",
             help="Keep games with partial ratings instead of dropping them",
         )
+        parser.add_argument("--run-id", default=None)
+        parser.add_argument("--in-progress", action="store_true")
         args = parser.parse_args()
 
         # Get the most recent game_ranks file
@@ -485,7 +488,14 @@ def main():
         game_ranks_files = list(ranks_dir.glob("boardgame_ranks_*.csv"))
         if not game_ranks_files:
             raise FileNotFoundError("No game ranks files found")
-        latest_ranks = latest_file(ranks_dir, "boardgame_ranks_*.csv")
+        run_ranks = (
+            ranks_dir / f"boardgame_ranks_{args.run_id}.csv" if args.run_id else None
+        )
+        latest_ranks = (
+            run_ranks
+            if run_ranks is not None and run_ranks.is_file()
+            else latest_file(ranks_dir, "boardgame_ranks_*.csv")
+        )
         logger.info(f"Using game ranks file: {latest_ranks}")
         df_ranks = pd.read_csv(
             latest_ranks,
@@ -501,7 +511,16 @@ def main():
         if not game_files:
             raise FileNotFoundError("No game data files found")
 
-        latest_games = latest_file(game_data_dir, "boardgame_data_*.duckdb")
+        run_games = (
+            game_data_dir / f"boardgame_data_{args.run_id}.duckdb"
+            if args.run_id
+            else None
+        )
+        latest_games = (
+            run_games
+            if run_games is not None and run_games.is_file()
+            else latest_file(game_data_dir, "boardgame_data_*.duckdb")
+        )
         logger.info(f"Using game data file: {latest_games}")
 
         # Read game data
@@ -510,7 +529,10 @@ def main():
 
         # Get existing ratings if continuing (DuckDB only)
         existing_ratings = None
-        ratings_store_path = ratings_dir / f"boardgame_ratings_{int(time())}.duckdb"
+        ratings_suffix = str(args.run_id) if args.run_id else str(int(time()))
+        if args.in_progress and args.run_id:
+            ratings_suffix = f"{ratings_suffix}.inprogress"
+        ratings_store_path = ratings_dir / f"boardgame_ratings_{ratings_suffix}.duckdb"
         if args.continue_from_last:
             ratings_files = list(ratings_dir.glob("boardgame_ratings_*.duckdb"))
             if ratings_files:
@@ -536,6 +558,7 @@ def main():
             boardgame_data=df_games,
             boardgame_ratings=existing_ratings,
             ratings_store_path=ratings_store_path,
+            game_data_store_path=latest_games,
             batch_saves=True,
             update_numratings=args.update_numratings,
             keep_partial_ratings=args.keep_partial_ratings,

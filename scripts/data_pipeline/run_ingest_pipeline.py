@@ -218,8 +218,11 @@ def _build_initial_state(
         for stage_name in stage_names
     }
     now = _utc_now_iso()
+    run_start = datetime.now(UTC)
+    run_id = str(int(run_start.timestamp()))
     return {
         "schema_version": 1,
+        "run_id": run_id,
         "status": "running",
         "started_at_utc": now,
         "updated_at_utc": now,
@@ -228,6 +231,77 @@ def _build_initial_state(
         "run_log_path": run_log_path,
         "stages": stage_records,
     }
+
+
+def _set_owner_pipeline_run_id(run_id: str) -> None:
+    workspace = Path(os.getenv("INGEST_WORKSPACE", "/app/data"))
+    owner_path = Path(
+        os.getenv("INGEST_LOCK_PATH", str(workspace / "ingest" / "run_owner.json"))
+    )
+    if not owner_path.is_file():
+        return
+    try:
+        with owner_path.open("r", encoding="utf-8") as handle:
+            owner = json.load(handle)
+        if not isinstance(owner, dict):
+            return
+        owner["pipeline_run_id"] = run_id
+        temporary_path = owner_path.with_name(f".{owner_path.name}.tmp")
+        descriptor = os.open(
+            temporary_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(owner, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(temporary_path, owner_path)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Unable to record pipeline run ID in {owner_path}: {exc}"
+        ) from exc
+
+
+def _publish_stage_artifact(
+    stage_name: str, run_id: str, *, allow_latest_game_data: bool = False
+) -> str | None:
+    project_root = Path(__file__).resolve().parents[2]
+    if stage_name == "get_ranks":
+        directory = project_root / "data" / "ingest" / "ranks"
+        source = directory / f"boardgame_ranks_{run_id}.inprogress.csv"
+        destination = directory / f"boardgame_ranks_{run_id}.csv"
+    elif stage_name == "get_game_data":
+        directory = project_root / "data" / "ingest" / "game_data"
+        source = directory / f"boardgame_data_{run_id}.inprogress.duckdb"
+        destination = directory / f"boardgame_data_{run_id}.duckdb"
+    elif stage_name == "get_ratings":
+        directory = project_root / "data" / "ingest" / "ratings"
+        candidates = list(directory.glob("boardgame_ratings_*.duckdb"))
+        if not candidates:
+            raise FileNotFoundError(f"No ratings DuckDB found in {directory}")
+        source = max(candidates, key=lambda path: path.stat().st_mtime)
+        destination = directory / f"boardgame_ratings_{run_id}.duckdb"
+    else:
+        return None
+
+    if not source.is_file():
+        if destination.is_file():
+            return str(destination)
+        if stage_name == "get_game_data" and allow_latest_game_data:
+            candidates = [
+                path
+                for path in directory.glob("boardgame_data_*.duckdb")
+                if ".inprogress." not in path.name
+            ]
+            if candidates:
+                source = max(candidates, key=lambda path: path.stat().st_mtime)
+        if not source.is_file():
+            raise FileNotFoundError(
+                f"Completed {stage_name} artifact not found: {source}"
+            )
+    if source != destination:
+        os.replace(source, destination)
+    return str(destination)
 
 
 def _save_state(state_path: Path, state: dict[str, Any]) -> None:
@@ -578,6 +652,11 @@ def parse_args() -> argparse.Namespace:
         help="Ignore existing state and start a fresh run state.",
     )
     parser.add_argument(
+        "--continue-from-last",
+        action="store_true",
+        help=("Continue game data from the latest DuckDB when starting a fresh run."),
+    )
+    parser.add_argument(
         "--log-dir",
         type=Path,
         default=_default_log_dir(),
@@ -737,6 +816,15 @@ def main() -> int:
         )
     else:
         state = existing_state
+        if args.only_stage and state.get("status") == "completed":
+            run_start = datetime.now(UTC)
+            state["run_id"] = str(int(run_start.timestamp()))
+            state["started_at_utc"] = _utc_now_iso()
+        elif "run_id" not in state and not args.only_stage:
+            # Keep legacy interrupted runs resumable with their original names.
+            logger.warning(
+                "Persisted run state has no run_id; resuming with legacy artifact naming."
+            )
         if args.include_user_collections and "get_user_collections" not in state.get(
             "stages", {}
         ):
@@ -788,11 +876,34 @@ def main() -> int:
             args.user_collection_refresh_threshold_percent
         ),
         user_collection_refresh_cycle_id=uuid.uuid4().hex,
-        continue_game_data=not start_new_run,
+        continue_game_data=not start_new_run or args.continue_from_last,
         only_stage=args.only_stage,
     )
+    run_id = state.get("run_id")
+    if run_id:
+        selected_stages = [
+            Stage(
+                name=stage.name,
+                command=[
+                    *stage.command,
+                    "--run-id",
+                    str(run_id),
+                    *(
+                        ["--in-progress"]
+                        if stage.name in {"get_ranks", "get_game_data", "get_ratings"}
+                        else []
+                    ),
+                ],
+            )
+            if stage.name in {"get_ranks", "get_game_data", "get_ratings"}
+            else stage
+            for stage in selected_stages
+        ]
+        logger.info("Pipeline run ID: %s", run_id)
     state["run_log_path"] = str(run_log_path)
     _save_state(args.state_path, state)
+    if run_id:
+        _set_owner_pipeline_run_id(str(run_id))
 
     logger.info("Using state file: %s", args.state_path)
     logger.info("Selected stages: %s", [stage.name for stage in selected_stages])
@@ -843,6 +954,16 @@ def main() -> int:
         result_code = _run_stage(stage)
         stage_state["last_attempt_finished_at_utc"] = _utc_now_iso()
         if result_code == 0:
+            if run_id:
+                artifact_path = _publish_stage_artifact(
+                    stage.name,
+                    str(run_id),
+                    allow_latest_game_data=bool(
+                        args.only_stage or args.continue_from_last
+                    ),
+                )
+                if artifact_path:
+                    stage_state["artifact_path"] = artifact_path
             stage_state["status"] = "completed"
             _save_state(args.state_path, state)
             logger.info("Stage %s completed.", stage.name)

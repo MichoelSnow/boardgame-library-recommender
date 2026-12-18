@@ -175,7 +175,21 @@ def test_save_suggested_num_players_handles_total_votes_int_entry(tmp_path):
     assert output_path.exists()
     saved = pd.read_csv(output_path, sep="|", escapechar="\\")
     assert len(saved) == 2
-    assert set(saved["player_count"].tolist()) == {1, 2}
+    actual = {
+        int(row.player_count): (
+            int(row.best),
+            int(row.recommended),
+            int(row.not_recommended),
+            int(row.total_votes),
+            int(row.game_total_votes),
+            row.recommendation_level,
+        )
+        for row in saved.itertuples(index=False)
+    }
+    assert actual == {
+        1: (20, 30, 10, 60, 100, "recommended"),
+        2: (25, 35, 5, 65, 100, "recommended"),
+    }
 
 
 def test_add_avg_box_volume_uses_english_versions_only():
